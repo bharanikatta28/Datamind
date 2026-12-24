@@ -1,0 +1,17 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in to DataMind</title><style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;
+background:#0d1b2a;color:#e8f1f2;font:16px/1.5 "Segoe UI",system-ui,sans-serif}
+main{width:100%;max-width:360px}h1{margin:0;font-size:2rem}p{color:#9fb3c8}
+label{display:block;margin:16px 0 4px}input{width:100%;padding:12px;font:inherit;color:inherit;background:#1b2d45;border:1px solid #3d5a80;border-radius:6px}
+button{width:100%;margin-top:20px;padding:12px;font:inherit;font-weight:600;background:#5eead4;color:#0d1b2a;border:0;border-radius:6px;cursor:pointer}
+:focus-visible{outline:2px solid #fbbf24;outline-offset:2px}#msg{color:#fca5a5;min-height:1.5em}
+</style></head><body><main><h1>DataMind</h1><p>Sign in to ask questions about your data.</p>
+<form id="f"><label for="u">Username</label><input id="u" autocomplete="username" required autofocus>
+<label for="p">Password</label><input id="p" type="password" autocomplete="current-password" required>
+<button type="submit" id="go">Log in</button><p id="msg" role="alert"></p></form></main><script>
+f.onsubmit=async e=>{e.preventDefault();msg.textContent="";
+try{const post=url=>fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:u.value,password:p.value})});
+let r=await post("/login");
+if(r.ok)location.href="/";else msg.textContent=(await r.json()).detail}catch{msg.textContent="Cannot reach the server."}};
+</script></body></html>

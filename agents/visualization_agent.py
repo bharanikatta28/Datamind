@@ -1,0 +1,111 @@
+from pathlib import Path
+
+import plotly.express as px
+import pandas as pd
+
+
+class VisualizationAgent:
+
+    def __init__(self):
+        self.output_dir = Path(__file__).resolve().parents[1] / "output"
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def run(
+        self,
+        data,
+        chart_type="bar",
+        x=None,
+        y=None,
+        output_path=None,
+        z=None,
+        color=None,
+    ):
+
+        if not isinstance(data, pd.DataFrame):
+
+            data = pd.DataFrame(data)
+
+        if data.empty:
+
+            return None
+
+        if x not in data.columns:
+
+            raise ValueError("Invalid x column")
+
+        if chart_type == "comparative":
+            if not isinstance(y, (list, tuple)) or any(value not in data.columns for value in y):
+                raise ValueError("Invalid comparative y columns")
+        elif y not in data.columns:
+            raise ValueError("Invalid y column")
+
+        if chart_type == "bar":
+
+            fig = px.bar(
+                data,
+                x=x,
+                y=y,
+                title=f"{y} by {x}"
+            )
+
+        elif chart_type == "line":
+
+            fig = px.line(
+                data,
+                x=x,
+                y=y,
+                title=f"{y} trend"
+            )
+
+        elif chart_type == "pie":
+
+            fig = px.pie(
+                data,
+                names=x,
+                values=y,
+                title=f"{y} distribution"
+            )
+
+        elif chart_type == "donut":
+            fig = px.pie(data, names=x, values=y, hole=0.5, title=f"{y} distribution")
+
+        elif chart_type == "area":
+            fig = px.area(data, x=x, y=y, title=f"{y} trend")
+
+        elif chart_type == "scatter":
+            fig = px.scatter(data, x=x, y=y, title=f"{y} against {x}")
+
+        elif chart_type == "histogram":
+            fig = px.histogram(data, x=y, title=f"Spread of {y}")
+
+        elif chart_type == "hbar":
+            fig = px.bar(data, x=y, y=x, orientation="h", title=f"{y} by {x}")
+
+        else:
+
+            raise ValueError(
+                "Unsupported chart type"
+            )
+
+        fig.update_layout(
+            template="plotly_white",
+            autosize=True,
+            margin={"l": 60, "r": 30, "t": 70, "b": 60},
+            legend_title_text=color or "Series",
+            hoverlabel={"namelength": -1},
+        )
+        if chart_type != "heatmap":
+            fig.update_xaxes(title_text=x, automargin=True)
+        fig.update_yaxes(title_text=(z if chart_type == "heatmap" else
+                                     (", ".join(y) if isinstance(y, (list, tuple)) else y)),
+                         automargin=True)
+
+        output_path = Path(output_path or self.output_dir / "data_chart.html")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        fig.write_html(
+            str(output_path),
+            include_plotlyjs=True
+        )
+
+        return str(output_path)

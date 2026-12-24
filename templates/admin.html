@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Users · DataMind</title>
+  <link rel="stylesheet" href="/static/style.css?v=original-2">
+</head>
+<body>
+  <main class="users-page">
+    <p><a class="header-button" href="/">Back to chat</a></p>
+    <h1>Users</h1>
+    <p class="users-note">Accounts added here are stored in PostgreSQL with hashed passwords.
+      Accounts from DATAMIND_USERS still work and are edited in that setting.</p>
+    <p id="users-status" class="import-status" role="status" aria-live="polite"></p>
+    <div class="users-scroll">
+      <table>
+        <thead><tr><th scope="col">Username</th><th scope="col">Role</th><th scope="col">Source</th><th scope="col">Action</th></tr></thead>
+        <tbody id="users-body"></tbody>
+      </table>
+    </div>
+    <h2>Add a user</h2>
+    <form id="add-user" class="import-form">
+      <label for="new-name">Username</label>
+      <input id="new-name" required maxlength="64" pattern="[A-Za-z0-9._\-]+" autocomplete="off">
+      <label for="new-password">Password (at least 8 characters)</label>
+      <input id="new-password" type="password" required minlength="8" maxlength="128" autocomplete="new-password">
+      <label for="new-role">Role</label>
+      <select id="new-role"></select>
+      <div class="import-actions"><button class="approve-operation" type="submit">Add user</button></div>
+    </form>
+  </main>
+  <script src="/static/admin.js?v=1" defer></script>
+</body>
+</html>
