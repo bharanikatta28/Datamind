@@ -1,0 +1,38 @@
+.ag{width:76px;height:58px;overflow:visible}
+.ag-shell{fill:var(--text);stroke:var(--muted);stroke-width:2}
+.ag-arm{fill:none;stroke:var(--primary);stroke-width:5;stroke-linecap:round}
+.ag-rotor{fill:var(--primary);transform-origin:center;transform-box:fill-box;animation:ag-spin .16s linear infinite alternate}
+.ag-eyes{fill:var(--success);transition:transform .25s}
+.ag-line{fill:none;stroke:var(--success);stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.ag-bob{animation:ag-bob 2.4s ease-in-out infinite}
+.ag-typing .ag-welcome .ag-eyes{transform:translateY(5px)}
+.ag-welcome .ag{width:130px;height:100px}
+
+.ag-db{display:inline-flex;flex-direction:column;gap:2px}
+.ag-db i{width:34px;height:12px;border-radius:50%/6px;background:var(--card);border:1px solid var(--success);animation:ag-led 1.2s infinite}
+.ag-db i:nth-child(2){animation-delay:.2s}.ag-db i:nth-child(3){animation-delay:.4s}
+.result-table tbody tr{animation:ag-row .35s ease-out backwards;animation-delay:calc(var(--i,0)*45ms)}
+.chart-frame{animation:ag-reveal .8s ease-out .15s backwards}
+.metric-card{animation:ag-pop .4s cubic-bezier(.3,1.5,.5,1) backwards}
+
+.ag-guard{float:right;animation:ag-pop .5s cubic-bezier(.3,1.5,.5,1)}
+.ag-shield{fill:var(--text);stroke:var(--success);stroke-width:3}
+.ag-error{animation:ag-tilt .7s ease-out forwards;width:max-content}
+.ag-crack{fill:none;stroke:var(--danger);stroke-width:3}
+
+.ag-import{position:relative;width:80px;height:80px;margin:8px auto;display:flex;align-items:flex-end;justify-content:center}
+.ag-import[hidden]{display:none}
+.ag-import b{position:absolute;left:32px;top:0;width:16px;height:12px;border-radius:3px;background:var(--warning);animation:ag-drop .9s ease-in infinite}
+.ag-import b:nth-of-type(2){animation-delay:.3s}.ag-import b:nth-of-type(3){animation-delay:.6s}
+.ag-import em{position:absolute;top:6px;font:700 30px/1 system-ui;color:var(--success);opacity:0}
+.ag-import.done b{display:none}.ag-import.done em{opacity:1;animation:ag-pop .5s}
+
+@keyframes ag-spin{from{transform:scaleX(1)}to{transform:scaleX(.2)}}
+@keyframes ag-bob{50%{transform:translateY(-6px)}}
+@keyframes ag-led{50%{background:var(--success)}}
+@keyframes ag-row{from{opacity:0;transform:translateX(-18px)}}
+@keyframes ag-reveal{from{clip-path:inset(100% 0 0 0)}to{clip-path:inset(0)}}
+@keyframes ag-pop{from{opacity:0;transform:scale(.6)}}
+@keyframes ag-tilt{40%{transform:rotate(-14deg)}to{transform:rotate(-8deg)}}
+@keyframes ag-drop{from{transform:translateY(0);opacity:1}to{transform:translateY(48px);opacity:.2}}
+@media (prefers-reduced-motion:reduce){.ag *,.ag-db i,.ag-guard,.ag-error,.ag-import b,.result-table tr,.chart-frame,.metric-card{animation:none!important}}

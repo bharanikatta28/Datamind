@@ -103,6 +103,16 @@ def _authenticate(header: str):
 SESSION_SECONDS = 8 * 3600
 _sessions = {}
 _failures = {}
+_locked = {}
+MAX_FAILURES = 3  # the third wrong password locks sign-in
+LOCK_SECONDS = 30
+
+
+def _locked_response(seconds):
+    return JSONResponse(
+        {"detail": f"Too many attempts. Wait {seconds} seconds.", "retry_after": seconds},
+        status_code=429,
+    )
 LOGIN_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates", "login.html")
 
 
@@ -127,9 +137,9 @@ def _session(token):
 
 async def _sign_in(request):
     client = request.client.host if request.client else ""
-    recent = [t for t in _failures.get(client, []) if t > time.time() - 60]
-    if len(recent) >= 5:
-        return JSONResponse({"detail": "Too many attempts. Wait a minute."}, status_code=429)
+    wait = _locked.get(client, 0) - time.time()
+    if wait > 0:
+        return _locked_response(int(wait) + 1)
     try:
         data = await request.json()
         pair = f"{data['username']}:{data['password']}"
@@ -139,8 +149,19 @@ async def _sign_in(request):
     header = "Basic " + base64.b64encode(pair.encode()).decode()
     role, _ = await run_in_threadpool(_authenticate, header)
     if role is None:
-        _failures[client] = recent + [time.time()]
-        return JSONResponse({"detail": "Wrong username or password."}, status_code=401)
+        # Read the list after the await, so parallel guesses are all counted.
+        recent = [t for t in _failures.get(client, []) if t > time.time() - 600]
+        recent.append(time.time())
+        if len(recent) >= MAX_FAILURES:
+            _failures.pop(client, None)
+            _locked[client] = time.time() + LOCK_SECONDS
+            return _locked_response(LOCK_SECONDS)
+        _failures[client] = recent
+        return JSONResponse(
+            {"detail": "Wrong username or password.",
+             "attempts_left": MAX_FAILURES - len(recent)},
+            status_code=401,
+        )
     account = await run_in_threadpool(_fingerprint, name)
     token = secrets.token_urlsafe(32)
     _sessions[token] = (name, account[0], time.time() + SESSION_SECONDS)
@@ -152,7 +173,7 @@ async def _sign_in(request):
 
 async def require_login(request, call_next):
     path = request.url.path
-    if path == "/health":
+    if path in ("/health", "/static/theme.css", "/static/theme.js"):
         return await call_next(request)
     origin = request.headers.get("origin")
     if origin and urlsplit(origin).netloc != request.headers.get("host"):

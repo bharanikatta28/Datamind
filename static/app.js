@@ -206,12 +206,15 @@ function applyTheme(theme) {
     isDark ? "Switch to light mode" : "Switch to dark mode",
   );
   themeToggleButton.title = `Switch to ${isDark ? "light" : "dark"} mode`;
-  themeColor.content = isDark ? "#071a33" : "#f6f7fb";
+  for (const frame of document.querySelectorAll(".chart-frame")) {
+    frame.contentWindow?.postMessage({ datamindTheme: theme }, "*");
+  }
+  themeColor.content = isDark ? "#111827" : "#F4F5F7";
   localStorage.setItem("datamind-theme", isDark ? "dark" : "light");
 }
 
 const savedTheme = localStorage.getItem("datamind-theme");
-applyTheme(savedTheme === "light" ? "light" : "dark");
+applyTheme(savedTheme === "dark" ? "dark" : "light");
 
 function saveCurrentThread() {
   localStorage.setItem("datamind-current-thread", threadId);
@@ -884,7 +887,7 @@ function addResultCard(content, payload, record = true) {
     frame.className = "chart-frame";
     frame.title = "Query results chart";
     frame.setAttribute("sandbox", "allow-scripts");
-    frame.src = `${payload.chart_url}?t=${Date.now()}`;
+    frame.src = `${payload.chart_url}?t=${Date.now()}#${document.documentElement.dataset.theme}`;
     card.appendChild(frame);
   } else if (payload.chart_requested) {
     const chartNote = document.createElement("p");
@@ -1557,7 +1560,7 @@ async function sendMessage(message) {
   addMessage("user", text);
   const previousPendingQuestion = pendingQuestion;
   const previousClarificationAttempts = clarificationAttempts;
-  const context = recentContext.slice(-3).join("\n").slice(-3000);
+  let context = recentContext.slice(-3).join("\n").slice(-3000);
   rememberContext(text);
   const question = pendingQuestion
     ? `${pendingQuestion}\n\nUser clarification: ${text}`
@@ -1573,7 +1576,7 @@ async function sendMessage(message) {
   setTypingIndicator(true);
 
   try {
-    const response = await fetch("/ask", {
+    const ask = () => fetch("/ask", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1583,6 +1586,14 @@ async function sendMessage(message) {
         skip_confirm: skipConfirmToggle.checked,
       }),
     });
+    let response = await ask();
+    if (response.status === 404) {
+      // The saved chat belongs to another account: continue in a new one.
+      threadId = crypto.randomUUID();
+      context = "";
+      saveCurrentThread();
+      response = await ask();
+    }
     const payload = await readApiPayload(response);
     if (!response.ok) {
       throw new Error(formatApiError(payload, "The request failed."));

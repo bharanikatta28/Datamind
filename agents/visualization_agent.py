@@ -1,6 +1,23 @@
 from pathlib import Path
 
 import plotly.express as px
+
+# Recolors the chart to match the app theme (sent in the URL hash or by message).
+_THEME_SCRIPT = """
+var chart = document.getElementById('{plot_id}');
+function paint(t) {
+  var d = t === 'dark', bg = d ? '#1F2937' : '#FFFFFF', line = d ? '#374151' : '#E5E7EB';
+  document.body.style.background = bg;
+  Plotly.relayout(chart, {paper_bgcolor: bg, plot_bgcolor: bg,
+    'font.color': d ? '#F3F4F6' : '#172B4D',
+    'xaxis.gridcolor': line, 'yaxis.gridcolor': line,
+    'xaxis.zerolinecolor': line, 'yaxis.zerolinecolor': line});
+}
+paint(location.hash.slice(1));
+addEventListener('message', function (e) {
+  if (e.data && e.data.datamindTheme) paint(e.data.datamindTheme);
+});
+"""
 import pandas as pd
 
 
@@ -89,6 +106,7 @@ class VisualizationAgent:
 
         fig.update_layout(
             template="plotly_white",
+            colorway=["#2563EB", "#64748B", "#60A5FA", "#334E7A", "#94A3B8"],
             autosize=True,
             margin={"l": 60, "r": 30, "t": 70, "b": 60},
             legend_title_text=color or "Series",
@@ -105,7 +123,8 @@ class VisualizationAgent:
 
         fig.write_html(
             str(output_path),
-            include_plotlyjs=True
+            include_plotlyjs=True,
+            post_script=_THEME_SCRIPT
         )
 
         return str(output_path)
