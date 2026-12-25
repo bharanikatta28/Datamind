@@ -125,7 +125,11 @@ Columns whose names look personal (email, phone, address, ids, account numbers,
 salary, person names) and columns blocked by the access policy are removed
 first; email addresses and long numbers inside other text are hidden. This is
 matching on names and patterns, so it can miss personal data stored under an
-unusual column name. Set `DATAMIND_ALLOW_AI_ANALYSIS=false` to turn it off.
+unusual column name. AI Analysis is OFF by default. An administrator (or the
+local unauthenticated owner when running on localhost) can switch it ON or OFF
+in Settings. The switch updates `DATAMIND_ALLOW_AI_ANALYSIS` at runtime and
+persists the choice in the ignored `datamind_runtime_settings.json` file. When
+OFF, the table-analysis workflow refuses to send table rows to the AI provider.
 
 Write requests pass through the write plan, SQL/type validation, permission
 checks, explicit human approval, approval-to-operation binding, transaction

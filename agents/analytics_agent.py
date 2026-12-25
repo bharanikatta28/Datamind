@@ -55,6 +55,20 @@ class AnalyticsAgent:
     }
 
     @staticmethod
+    def _with_line_cost(df):
+        """Unit prices are never totals: multiply by quantity, then drop them."""
+        lower = {str(c).casefold(): c for c in df.columns}
+        unit = next((lower[n] for n in ("unit_cost", "cost_price", "purchase_price") if n in lower), None)
+        if unit is None:
+            return df
+        quantity = next((lower[n] for n in ("quantity", "qty", "units", "units_sold") if n in lower), None)
+        if quantity is not None and "total_cost" not in lower:
+            df = df.assign(total_cost=pd.to_numeric(df[unit], errors="coerce")
+                           * pd.to_numeric(df[quantity], errors="coerce"))
+            return df.drop(columns=[unit, quantity])
+        return df.drop(columns=[unit])
+
+    @staticmethod
     def _metric_column(df, aliases, allow_single_numeric=True):
         matching = {
             str(column).strip().lower(): column
@@ -271,6 +285,7 @@ class AnalyticsAgent:
                 message = "Revenue summary is unavailable because the result has no clear revenue column."
 
         elif metric == "profit_loss":
+            df = self._with_line_cost(df)
             revenue_column = self._metric_column(
                 df,
                 (
@@ -296,7 +311,6 @@ class AnalyticsAgent:
                     "costs",
                     "total_cost",
                     "cost_amount",
-                    "unit_cost",
                 ),
                 allow_single_numeric=False
             )
@@ -319,6 +333,7 @@ class AnalyticsAgent:
                 message = "Profit and loss summary needs identifiable revenue and expense columns."
 
         elif metric == "expenses":
+            df = self._with_line_cost(df)
             expense_column = self._metric_column(
                 df,
                 (
@@ -329,7 +344,6 @@ class AnalyticsAgent:
                     "costs",
                     "total_cost",
                     "cost_amount",
-                    "unit_cost",
                 ),
             )
             if expense_column is not None:

@@ -37,20 +37,32 @@ def _make_read_only(conn, name):
     return None
 
 
+def max_result_rows() -> int:
+    """Most rows one query may load into memory."""
+    try:
+        value = int(os.getenv("DATAMIND_MAX_RESULT_ROWS", "50000"))
+        return max(1, min(value, 500000))
+    except ValueError:
+        return 50000
+
+
 def execute_query(sql):
     try:
         with read_only_engine.connect() as conn:
             undo = _make_read_only(conn, read_only_engine.dialect.name)
             try:
                 # A colon inside a value such as 'a :b' is not a parameter.
-                result = conn.execute(text(re.sub(r"(?<![:\w\\]):(?=\w)", r"\\:", sql)))
+                result = conn.execution_options(stream_results=True).execute(text(re.sub(r"(?<![:\w\\]):(?=\w)", r"\\:", sql)))
                 columns = list(result.keys())
-                records = [dict(zip(columns, row)) for row in result.fetchall()]
+                limit = max_result_rows()
+                fetched = result.fetchmany(limit + 1)
+                records = [dict(zip(columns, row)) for row in fetched[:limit]]
             finally:
                 conn.rollback()
                 if undo:
                     conn.exec_driver_sql(undo)
                     conn.commit()
-            return {"columns": columns, "rows": records, "row_count": len(records)}
+            return {"columns": columns, "rows": records, "row_count": len(records),
+                    "truncated": len(fetched) > limit}
     except Exception as e:
         raise RuntimeError(f"Query execution failed: {e}")

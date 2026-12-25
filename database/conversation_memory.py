@@ -221,17 +221,17 @@ class SQLiteConversationMemory:
         ]
 
     def save_result(self, thread_id, payload):
-        """Keep what the latest turn showed (at most 500 rows per table)."""
+        """Persist the complete result returned by the database executor.
+
+        The executor owns the configurable safety ceiling; memory must not
+        silently apply a second, smaller 500-row truncation.
+        """
         data = {key: payload[key] for key in (
             "response", "answer", "columns", "rows", "tables_data",
             "metrics", "analytics_message", "chart_url", "sql",
         ) if payload.get(key)}
         if not any(data.get(k) for k in ("rows", "tables_data", "metrics", "chart_url")):
             return
-        if "rows" in data:
-            data["rows"] = data["rows"][:500]
-        if "tables_data" in data:
-            data["tables_data"] = [{**t, "rows": t.get("rows", [])[:500]} for t in data["tables_data"]]
         with closing(self._connect()) as connection, connection:
             connection.execute(
                 "UPDATE conversation_memory SET result_json = ? WHERE thread_id = ? AND turn_number = "

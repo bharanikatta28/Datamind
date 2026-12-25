@@ -6,10 +6,10 @@ import plotly.express as px
 _THEME_SCRIPT = """
 var chart = document.getElementById('{plot_id}');
 function paint(t) {
-  var d = t === 'dark', bg = d ? '#1F2937' : '#FFFFFF', line = d ? '#374151' : '#E5E7EB';
+  var d = t === 'dark', bg = d ? '#1E293B' : '#FFFFFF', line = d ? '#334155' : '#E2E8F0';
   document.body.style.background = bg;
   Plotly.relayout(chart, {paper_bgcolor: bg, plot_bgcolor: bg,
-    'font.color': d ? '#F3F4F6' : '#172B4D',
+    'font.color': d ? '#FFFFFF' : '#0F172A',
     'xaxis.gridcolor': line, 'yaxis.gridcolor': line,
     'xaxis.zerolinecolor': line, 'yaxis.zerolinecolor': line});
 }
@@ -106,7 +106,7 @@ class VisualizationAgent:
 
         fig.update_layout(
             template="plotly_white",
-            colorway=["#2563EB", "#64748B", "#60A5FA", "#334E7A", "#94A3B8"],
+            colorway=["#2563EB", "#60A5FA", "#1E40AF", "#94A3B8", "#93C5FD"],
             autosize=True,
             margin={"l": 60, "r": 30, "t": 70, "b": 60},
             legend_title_text=color or "Series",

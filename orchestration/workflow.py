@@ -20,6 +20,8 @@ from agents.sql_agent import SQLAgent
 from agents.write_agent import WriteAgent
 from analytics_tools import ai_share, chat
 from config import llm
+from database.executor import max_result_rows
+from analytics_tools.semantic_finance import plan_financial_query, sql_violations
 from database.executor import read_only_engine
 from agents.answer_agent import AnswerAgent
 from agents.validation_agent import SQLValidationAgent
@@ -65,6 +67,9 @@ class AgentState(TypedDict, total=False):
     clarification: str
 
     unsupported_request: str
+    financial_pending: dict
+    financial_confirmed: dict
+    financial_plan: dict
 
     sql: str
 
@@ -165,122 +170,6 @@ def _financial_tables(schema):
         ):
             found.append(table_name)
     return found
-
-
-def financial_data_gap(question: str, schema: dict):
-
-    terms = set(re.findall(r"[a-z]+", question.casefold()))
-    asks_profitability = bool(
-        terms.intersection(
-            {
-                "profit",
-                "profitability",
-                "loss",
-                "losses",
-                "lose",
-                "losing",
-                "unprofitable",
-                "margin",
-                "margins",
-            }
-        )
-    )
-    asks_revenue = bool(
-        terms.intersection(
-            {"revenue", "sales", "sale", "income", "earnings"}
-        )
-    )
-    asks_expenses = bool(
-        terms.intersection(
-            {
-                "cost",
-                "costs",
-                "expense",
-                "expenses",
-                "spend",
-                "spent",
-                "spending",
-                "expenditure",
-                "expenditures",
-            }
-        )
-    )
-
-    if not (asks_profitability or asks_revenue or asks_expenses):
-        return ""
-
-    has_revenue = has_expenses = has_profit = False
-    for table_name, table in schema.items():
-        tokens = set(
-            re.findall(r"[a-z0-9]+", table_name.rsplit(".", 1)[-1].casefold())
-        )
-        columns = {
-            re.sub(r"[^a-z0-9]+", "_", item["name"].casefold()).strip("_")
-            for item in table["columns"]
-        }
-        has_amount = bool(
-            columns & {"amount", "total", "total_amount", "value"}
-        )
-        has_price_and_quantity = bool(
-            columns & {"price", "unit_price", "selling_price"}
-        ) and bool(columns & {"quantity", "qty", "units"})
-
-        if (
-            _any_hint(columns, _REVENUE_HINTS)
-            or has_price_and_quantity
-            or (has_amount and tokens & _REVENUE_TABLE_WORDS)
-        ):
-            has_revenue = True
-        if (
-            _any_hint(columns, _COST_HINTS)
-            or (has_amount and tokens & _COST_TABLE_WORDS)
-        ):
-            has_expenses = True
-        if _any_hint(columns, ("profit",)) or columns & {
-            "net_income", "loss", "net_loss",
-        }:
-            has_profit = True
-
-    missing = []
-    if asks_profitability:
-        if not has_profit:
-            if not has_revenue:
-                missing.append("revenue/sales")
-            if not has_expenses:
-                missing.append("cost/expense")
-    else:
-        if asks_revenue and not has_revenue:
-            missing.append("revenue/sales")
-        if asks_expenses and not has_expenses:
-            missing.append("cost/expense")
-
-    if not missing:
-        return ""
-
-    if asks_profitability:
-        return (
-            "I can't calculate profit or loss reliably because the connected "
-            f"schema has no identifiable {' and '.join(missing)} measures. "
-            "Use Database tables to review the available fields, or connect "
-            "data that includes the missing measures."
-        )
-    if asks_revenue and asks_expenses:
-        return (
-            "I can't compare revenue and expenses reliably because the "
-            f"connected schema has no identifiable {' and '.join(missing)} "
-            "measures. Use Database tables to review the available fields."
-        )
-    if asks_revenue:
-        return (
-            "I can't report revenue reliably because the connected schema "
-            f"has no identifiable {' or '.join(missing)} measures. Use "
-            "Database tables to review the available fields."
-        )
-    return (
-        "I can't report expenses reliably because the connected schema "
-        f"has no identifiable {' or '.join(missing)} measures. Use "
-        "Database tables to review the available fields."
-    )
 
 
 def is_greeting(question: str):
@@ -511,8 +400,9 @@ def analyse_tables_node(state: AgentState):
             "database_result": {"columns": [], "rows": [], "row_count": 0},
         }
 
-    if os.getenv("DATAMIND_ALLOW_AI_ANALYSIS", "true").strip().casefold() != "true":
-        return reply("AI reading of data is turned off on this server.")
+    if os.getenv("DATAMIND_ALLOW_AI_ANALYSIS", "false").strip().casefold() != "true":
+        return reply("AI reading of data is turned off. No rows were sent. An administrator can "
+                     "enable it with DATAMIND_ALLOW_AI_ANALYSIS=true.")
     schema = _visible_schema_or_empty()
     names = analysis_request(state["question"], lambda: schema, state.get("last_tables"))
     if not names:
@@ -621,9 +511,56 @@ def insights_node(state: AgentState):
     }
 
 
+def _confirmed_answer(state):
+    """Turns a reply such as "public.sales.net_sales" back into the original question."""
+    pending = state.get("financial_pending") or {}
+    reply = state.get("question", "").casefold()
+    chosen = [o for o in pending.get("options", []) if o.casefold() in reply]
+    chosen = [o for o in chosen if not any(o != x and o in x for x in chosen)]
+    if len(chosen) != 1:
+        return {"financial_pending": {}}
+    return {
+        "question": pending["question"],
+        "financial_pending": {},
+        "financial_confirmed": {**(state.get("financial_confirmed") or {}), pending["role"]: chosen[0]},
+    }
+
+
+def financial_node(state: AgentState):
+    plan = plan_financial_query(
+        state["question"],
+        _visible_schema_or_empty() or state.get("schema", {}),
+        state.get("financial_confirmed"),
+    )
+    if "clarify" in plan:
+        return {
+            "financial_plan": plan,
+            "clarification": plan["clarify"],
+            "financial_pending": {"question": state["question"], "role": plan["role"],
+                                  "options": plan["options"]},
+        }
+    if "unsupported" in plan:
+        return {"financial_plan": plan, "unsupported_request": plan["unsupported"]}
+    if "sql" in plan:
+        return {"financial_plan": plan, "sql": plan["sql"], "sql_explanation": plan["explanation"],
+                "schema": _visible_schema_or_empty() or state.get("schema", {}),
+                "sql_attempts": MAX_SQL_ATTEMPTS}
+    return {"financial_plan": plan}
+
+
+def route_after_financial(state: AgentState):
+    if state.get("unsupported_request"):
+        return "unsupported"
+    if state.get("clarification"):
+        return "clarification"
+    return "validation" if state.get("sql") else "query_plan"
+
+
 def begin_request_node(state: AgentState):
 
     return {
+        **_confirmed_answer(state),
+        "financial_plan": {},
         "response": "",
         "conversation_id": state.get("conversation_id", ""),
         "user_id": state.get("user_id", ""),
@@ -751,7 +688,7 @@ def _tables_data_response(state: AgentState, only_tables=None):
             "response": "No tables are currently available in the connected database.",
         }
 
-    row_limit = _all_tables_row_limit()
+    row_limit = min(_all_tables_row_limit(), max_result_rows())
     queries = []
     skipped = []
     for table_name in table_names:
@@ -1479,11 +1416,6 @@ def schema_node(state: AgentState):
                 if len(schema) >= 12:
                     break
                 schema.setdefault(table_name, visible_schema[table_name])
-        if state.get("intent", {}).get("action") == "read":
-            data_gap = financial_data_gap(
-                state["question"],
-                visible_schema or schema,
-            )
     return {
         "schema": schema,
         "unsupported_request": data_gap,
@@ -1648,7 +1580,8 @@ def sql_node(state: AgentState):
         question=state["question"],
         intent=state["intent"],
         schema=state["schema"],
-        context=state.get("conversation_context", ""),
+        context="\n".join(filter(None, [state.get("conversation_context", ""),
+                                    state.get("financial_plan", {}).get("hint", "")])),
         previous_sql=state.get("sql", ""),
         correction_feedback=state.get("sql_error", ""),
         execution_plan=state.get("execution_plan", {}),
@@ -1857,6 +1790,9 @@ def validation_node(state: AgentState):
             state["sql"],
             schema=state.get("schema"),
         )
+        problem = sql_violations(result["sql"], state.get("question", ""))
+        if problem:
+            raise ValueError(problem)
     except ValueError as exc:
         recovery = error_recovery_agent.recover(
             exc,
@@ -2027,6 +1963,9 @@ def sql_failed_node(state: AgentState):
 def analytics_node(state: AgentState):
 
     metric = state["intent"].get("metric")
+
+    if state["database_result"].get("truncated"):
+        return {"analytics_result": {"metrics": {}, "message": "Totals are omitted because the result was cut off."}}
 
     result = analytics_agent.run(
         state["database_result"],
@@ -2275,6 +2214,10 @@ def answer_node(state: AgentState):
     rows = database_result.get("rows", [])
     row_count = database_result.get("row_count", len(rows))
 
+    if database_result.get("truncated"):
+        return {"answer": f"Only the first {len(rows):,} rows are shown; the query returned more. "
+                          "Add a filter or ask for a grouped total."}
+
     if not rows:
         filter_suggestion = suggest_filter_values(state)
         if filter_suggestion:
@@ -2289,15 +2232,28 @@ def answer_node(state: AgentState):
             )
         }
 
-    return {
-        "answer": answer_agent.run(
-            row_count=row_count,
-            rows=rows,
-            metrics=state["analytics_result"].get("metrics", {}),
-            analytics_message=state["analytics_result"].get("message", ""),
-            question=state["question"],
-        )
-    }
+    answer = answer_agent.run(
+        row_count=row_count,
+        rows=rows,
+        metrics=state["analytics_result"].get("metrics", {}),
+        analytics_message=state["analytics_result"].get("message", ""),
+        question=state["question"],
+    )
+    financial_plan = state.get("financial_plan") or {}
+    sources = financial_plan.get("financial_sources") or {}
+    gaps = financial_plan.get("financial_gaps") or {}
+    if financial_plan.get("financial_overview"):
+        if sources:
+            answer += "\n\nCalculated from PostgreSQL columns: " + "; ".join(
+                f"{role.replace('_', ' ')} = {column}" for role, column in sources.items()
+            ) + "."
+        if gaps:
+            answer += "\n\nNot calculated (insufficient or ambiguous data): " + "; ".join(
+                f"{role.replace('_', ' ')} — {reason}" for role, reason in gaps.items()
+            ) + "."
+        answer += "\nGross profit = revenue - COGS; net profit = gross profit - operating expenses."
+        answer += "\nMissing measures are not treated as zero."
+    return {"answer": answer}
 
 
 def build_workflow():
@@ -2320,6 +2276,10 @@ def build_workflow():
     workflow.add_node("schema_response", schema_response_node)
     workflow.add_node("query_plan", query_plan_node)
     workflow.add_node("sql", sql_node)
+    workflow.add_node("financial", financial_node)
+    workflow.add_conditional_edges("financial", route_after_financial, {
+        "unsupported": "unsupported_request", "clarification": "clarification",
+        "validation": "validation", "query_plan": "query_plan"})
     workflow.add_node("write_plan", write_plan_node)
     workflow.add_node("write_approval", write_approval_node)
     workflow.add_node("execute_write", execute_write_node)
@@ -2387,7 +2347,7 @@ def build_workflow():
             "unsupported": "unsupported_request",
             "schema_response": "schema_response",
             "business_chat": "business_chat",
-            "query_plan": "query_plan",
+            "query_plan": "financial",
             "write_plan": "write_plan",
         },
     )

@@ -1,0 +1,5 @@
+{"time": "2026-12-25T05:36:01+00:00", "action": "sign_in", "user": "datamind", "role": "admin", "client": "127.0.0.1"}
+{"time": "2026-12-25T05:36:46+00:00", "action": "sign_in_failed", "user": "cd", "client": "127.0.0.1"}
+{"time": "2026-12-25T05:36:47+00:00", "action": "sign_in_failed", "user": "cd", "client": "127.0.0.1"}
+{"time": "2026-12-25T05:36:48+00:00", "action": "sign_in_locked", "user": "cd", "client": "127.0.0.1"}
+{"time": "2026-12-25T05:37:42+00:00", "action": "sign_in", "user": "datamind", "role": "admin", "client": "127.0.0.1"}

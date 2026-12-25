@@ -3,6 +3,7 @@ so the existing workflow handles it as before."""
 import re
 
 from analytics_tools import analysis, insights
+from analytics_tools.semantic_finance import is_outgoing
 
 REVENUE = ("total_amount", "sales_amount", "revenue", "order_total", "total_sales", "line_total")
 COST = ("cost_amount", "total_cost", "cost_of_goods", "cogs", "line_cost")
@@ -34,7 +35,7 @@ def match(question: str, schema: dict):
 
     options = []
     for name, details in schema.items():
-        revenue = _one(details, REVENUE)
+        revenue = None if is_outgoing(name) else _one(details, REVENUE)
         columns = {c["name"].lower(): c for c in details["columns"]}
 
         def pick(*names):

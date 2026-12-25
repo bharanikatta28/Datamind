@@ -1,4 +1,5 @@
 """Local business insights. No LLM calls: results never leave the app."""
+from analytics_tools.semantic_finance import UNIT_COST, is_outgoing
 import logging
 from datetime import date, timedelta
 from io import BytesIO
@@ -312,6 +313,10 @@ def finance_summary(engine, schema: dict, name: str, revenue: str, cost: str = N
                     expense: str = None, tax: str = None) -> dict:
     """Gross profit needs cost of goods; net profit also needs expenses and tax."""
     t = _table(schema, name)
+    if is_outgoing(name):
+        raise ValueError(f"{name} records money going out and cannot be used as revenue.")
+    if cost and cost.casefold() in UNIT_COST:
+        raise ValueError(f"{cost} is a per-unit cost. Choose a total cost column.")
     chosen = {"revenue": revenue, "cost_of_goods": cost, "operating_expenses": expense, "tax": tax}
     chosen = {key: col for key, col in chosen.items() if col}
     if any(col not in t.c for col in chosen.values()):

@@ -2198,3 +2198,6 @@ body {
 .show-more-rows:hover {
   border-color: #087bf0;
 }
+
+/* DataMind light-surface polish */
+:root[data-theme="light"] { --bg:#F1F5F9; --card:#FBFDFF; }

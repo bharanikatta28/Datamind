@@ -1,13 +1,14 @@
 /* DataMind agent animations for the chat screen. Watches the page; app.js is unchanged. */
 (() => {
-  const drone = (mood = "", extra = "") => `<svg class="ag ${mood}" viewBox="0 0 120 92" aria-hidden="true"><g class="ag-bob">
-    <path d="M36 40Q18 36 14 22M84 40Q102 36 106 22" class="ag-arm"/>
-    <ellipse class="ag-rotor" cx="14" cy="19" rx="14" ry="3"/><ellipse class="ag-rotor" cx="106" cy="19" rx="14" ry="3"/>
-    <g class="ag-head"><rect x="32" y="20" width="56" height="50" rx="23" class="ag-shell"/>
-    <rect x="40" y="29" width="40" height="24" rx="12" fill="#08162b"/>
+  const drone = (mood = "", extra = "") => `<svg class="ag ${mood}" viewBox="0 0 160 110" aria-hidden="true"><g class="ag-bob">
+    <path d="M54 48C39 47 31 39 22 25L10 15M106 48C121 47 129 39 138 25L150 15" class="ag-arm"/>
+    <path d="M8 13Q20 5 34 12M126 12Q140 5 152 13" class="ag-wing"/>
+    <ellipse class="ag-rotor" cx="21" cy="13" rx="15" ry="4"/><ellipse class="ag-rotor" cx="139" cy="13" rx="15" ry="4"/>
+    <g class="ag-head"><rect x="48" y="27" width="64" height="56" rx="25" class="ag-shell"/>
+    <rect x="57" y="38" width="46" height="27" rx="13" fill="#08162b"/>
     <g class="ag-eyes">${mood === "sad"
-      ? '<path d="M47 37l8 8m0-8l-8 8M65 37l8 8m0-8l-8 8" class="ag-line"/>'
-      : '<ellipse cx="51" cy="41" rx="3.5" ry="5"/><ellipse cx="69" cy="41" rx="3.5" ry="5"/>'}</g></g>${extra}</g></svg>`;
+      ? '<path d="M66 47l8 8m0-8l-8 8M86 47l8 8m0-8l-8 8" class="ag-line"/>'
+      : '<ellipse cx="70" cy="51" rx="4" ry="6"/><ellipse cx="90" cy="51" rx="4" ry="6"/>'}</g></g>${extra}</g></svg>`;
   const shield = '<path class="ag-shield" d="M84 46l16-6 16 6v14q-3 18-16 24-13-6-16-24z"/><path d="M93 61l5 5 10-11" class="ag-line"/>';
   const crack = '<path class="ag-crack" d="M92 52l8 9-7 8 9 10-5 8"/>';
   const make = (cls, html) => Object.assign(document.createElement("div"), { className: cls, innerHTML: html });

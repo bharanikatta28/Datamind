@@ -7,10 +7,14 @@ const sendButton = document.getElementById("send");
 const status = document.getElementById("status");
 const newChatButton = document.getElementById("new-chat");
 const deleteAllChatsButton = document.getElementById("delete-all-chats");
-const themeToggleButton = document.getElementById("theme-toggle");
-const themeIcon = document.getElementById("theme-icon");
-const themeLabel = document.getElementById("theme-label");
 const themeColor = document.getElementById("theme-color");
+const settingsButton = document.getElementById("settings-button");
+const settingsDialog = document.getElementById("settings-dialog");
+const closeSettingsDialogButton = document.getElementById("close-settings-dialog");
+const darkModeToggle = document.getElementById("dark-mode-toggle");
+const aiAnalysisToggle = document.getElementById("ai-analysis-toggle");
+const settingsStatus = document.getElementById("settings-status");
+const skipConfirmToggle = document.getElementById("skip-confirm");
 const databaseTablesButton = document.getElementById("database-tables-button");
 const sidebar = document.getElementById("sidebar");
 const sidebarToggleButton = document.getElementById("sidebar-toggle");
@@ -198,23 +202,143 @@ async function clearChatTranscripts() {
 }
 
 function applyTheme(theme) {
-  const isDark = theme === "dark";
-  document.documentElement.dataset.theme = isDark ? "dark" : "light";
-  themeLabel.textContent = "Screen Mode";
-  themeToggleButton.setAttribute(
-    "aria-label",
-    isDark ? "Switch to light mode" : "Switch to dark mode",
-  );
-  themeToggleButton.title = `Switch to ${isDark ? "light" : "dark"} mode`;
+  const appliedTheme = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = appliedTheme;
+
   for (const frame of document.querySelectorAll(".chart-frame")) {
-    frame.contentWindow?.postMessage({ datamindTheme: theme }, "*");
+    try {
+      frame.contentWindow?.postMessage({ datamindTheme: appliedTheme }, "*");
+    } catch (error) {
+      // A chart may be unloading; it should not interrupt theme changes.
+    }
   }
-  themeColor.content = isDark ? "#111827" : "#F4F5F7";
-  localStorage.setItem("datamind-theme", isDark ? "dark" : "light");
+
+  if (themeColor) {
+    themeColor.content = appliedTheme === "dark" ? "#0F172A" : "#F8FAFC";
+  }
+  try {
+    localStorage.setItem("datamind-theme", appliedTheme);
+    localStorage.setItem("datamind-theme-preference", appliedTheme);
+  } catch (error) {
+    // The selected theme still applies for this page view without storage.
+  }
 }
 
-const savedTheme = localStorage.getItem("datamind-theme");
+let savedTheme = "light";
+try {
+  savedTheme = localStorage.getItem("datamind-theme-preference") ||
+    localStorage.getItem("datamind-theme") || "light";
+} catch (error) {
+  savedTheme = document.documentElement.dataset.theme || "light";
+}
 applyTheme(savedTheme === "dark" ? "dark" : "light");
+
+function setSwitchState(toggle, stateId) {
+  const state = document.getElementById(stateId);
+  if (state && toggle) state.textContent = toggle.checked ? "ON" : "OFF";
+}
+
+function setSettingsStatus(message, isError = false) {
+  if (!settingsStatus) return;
+  settingsStatus.textContent = message || "";
+  settingsStatus.dataset.state = isError ? "error" : "ok";
+}
+
+async function openSettings() {
+  if (!settingsDialog) return;
+
+  darkModeToggle.checked = document.documentElement.dataset.theme === "dark";
+  setSwitchState(darkModeToggle, "dark-mode-state");
+
+  try {
+    if (skipConfirmToggle) {
+      skipConfirmToggle.checked = localStorage.getItem("datamind-skip-confirm") === "on";
+    }
+  } catch (error) {
+    if (skipConfirmToggle) skipConfirmToggle.checked = false;
+  }
+  setSwitchState(skipConfirmToggle, "skip-confirm-state");
+
+  aiAnalysisToggle.checked = false;
+  aiAnalysisToggle.disabled = true;
+  setSwitchState(aiAnalysisToggle, "ai-analysis-state");
+  setSettingsStatus("Loading AI analysis setting...");
+
+  if (typeof settingsDialog.showModal === "function") {
+    if (!settingsDialog.open) settingsDialog.showModal();
+  } else {
+    settingsDialog.setAttribute("open", "");
+  }
+
+  try {
+    const response = await fetch("/settings", { credentials: "same-origin" });
+    const payload = await readApiPayload(response);
+    if (!response.ok) throw new Error(formatApiError(payload, "Could not load settings."));
+    aiAnalysisToggle.checked = Boolean(payload.allow_ai_analysis);
+    aiAnalysisToggle.disabled = !payload.can_manage_ai_analysis;
+    setSwitchState(aiAnalysisToggle, "ai-analysis-state");
+    setSettingsStatus(payload.can_manage_ai_analysis
+      ? "Settings are saved automatically."
+      : "Only an administrator can change AI Analysis.");
+  } catch (error) {
+    aiAnalysisToggle.disabled = true;
+    setSettingsStatus(error.message || "Could not load AI Analysis setting.", true);
+  }
+}
+
+settingsButton?.addEventListener("click", openSettings);
+closeSettingsDialogButton?.addEventListener("click", () => {
+  if (settingsDialog?.close) settingsDialog.close();
+  else settingsDialog?.removeAttribute("open");
+});
+
+darkModeToggle?.addEventListener("change", () => {
+  applyTheme(darkModeToggle.checked ? "dark" : "light");
+  setSwitchState(darkModeToggle, "dark-mode-state");
+});
+
+if (skipConfirmToggle) {
+  try {
+    skipConfirmToggle.checked = localStorage.getItem("datamind-skip-confirm") === "on";
+  } catch (error) {
+    skipConfirmToggle.checked = false;
+  }
+  setSwitchState(skipConfirmToggle, "skip-confirm-state");
+  skipConfirmToggle.addEventListener("change", () => {
+    try {
+      localStorage.setItem("datamind-skip-confirm", skipConfirmToggle.checked ? "on" : "off");
+    } catch (error) {
+      setSettingsStatus("Could not save Skip Confirmation in this browser.", true);
+    }
+    setSwitchState(skipConfirmToggle, "skip-confirm-state");
+  });
+}
+
+aiAnalysisToggle?.addEventListener("change", async () => {
+  const requestedValue = aiAnalysisToggle.checked;
+  aiAnalysisToggle.disabled = true;
+  setSettingsStatus("Updating AI Analysis...");
+  try {
+    const response = await fetch("/settings/ai-analysis", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: requestedValue }),
+    });
+    const payload = await readApiPayload(response);
+    if (!response.ok) throw new Error(formatApiError(payload, "Could not update AI Analysis."));
+    aiAnalysisToggle.checked = Boolean(payload.allow_ai_analysis);
+    setSettingsStatus(aiAnalysisToggle.checked
+      ? "AI Analysis is ON. Selected rows may be sent to the configured AI model."
+      : "AI Analysis is OFF. Table rows will not be sent for AI analysis.");
+  } catch (error) {
+    aiAnalysisToggle.checked = !requestedValue;
+    setSettingsStatus(error.message || "Could not update AI Analysis.", true);
+  } finally {
+    aiAnalysisToggle.disabled = false;
+    setSwitchState(aiAnalysisToggle, "ai-analysis-state");
+  }
+});
 
 function saveCurrentThread() {
   localStorage.setItem("datamind-current-thread", threadId);
@@ -750,16 +874,20 @@ function buildResultTable(columns, rows) {
     head.appendChild(th);
   }
   const body = table.createTBody();
-  const CHUNK = 500;
+  const CHUNK = 1000;
   let rendered = 0;
   const outer = document.createElement("div");
 
   const moreButton = document.createElement("button");
   moreButton.type = "button";
   moreButton.className = "show-more-rows";
+  const allButton = document.createElement("button");
+  allButton.type = "button";
+  allButton.className = "show-more-rows show-all-rows";
+  allButton.textContent = `Show all ${rows.length.toLocaleString()} rows`;
 
-  function renderChunk() {
-    const end = Math.min(rendered + CHUNK, rows.length);
+  function renderChunk(showAll = false) {
+    const end = showAll ? rows.length : Math.min(rendered + CHUNK, rows.length);
     for (; rendered < end; rendered += 1) {
       const row = rows[rendered];
       const tr = body.insertRow();
@@ -769,17 +897,20 @@ function buildResultTable(columns, rows) {
     }
     if (rendered >= rows.length) {
       moreButton.hidden = true;
+      allButton.hidden = true;
     } else {
       moreButton.textContent =
         `Showing ${rendered.toLocaleString()} of ${rows.length.toLocaleString()} rows. ` +
-        `Show ${Math.min(CHUNK, rows.length - rendered).toLocaleString()} more`;
+        `Show next ${Math.min(CHUNK, rows.length - rendered).toLocaleString()}`;
+      allButton.hidden = false;
     }
   }
 
-  moreButton.addEventListener("click", renderChunk);
-  renderChunk();
+  moreButton.addEventListener("click", () => renderChunk(false));
+  allButton.addEventListener("click", () => renderChunk(true));
+  renderChunk(false);
   wrap.appendChild(table);
-  outer.append(wrap, moreButton);
+  outer.append(wrap, moreButton, allButton);
   return outer;
 }
 
@@ -1583,7 +1714,7 @@ async function sendMessage(message) {
         question,
         context,
         thread_id: threadId,
-        skip_confirm: skipConfirmToggle.checked,
+        skip_confirm: Boolean(skipConfirmToggle?.checked),
       }),
     });
     let response = await ask();
@@ -1731,12 +1862,6 @@ input.addEventListener("keydown", (event) => {
     event.preventDefault();
     form.requestSubmit();
   }
-});
-
-themeToggleButton.addEventListener("click", () => {
-  const nextTheme =
-    document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  applyTheme(nextTheme);
 });
 
 function startNewChat() {
@@ -1931,15 +2056,4 @@ loadRecentChats().then(() => {
   }
 });
 
-const skipConfirmToggle = document.getElementById("skip-confirm");
-try {
-  skipConfirmToggle.checked = localStorage.getItem("datamind-skip-confirm") === "on";
-} catch (error) {
-  skipConfirmToggle.checked = false;
-}
-skipConfirmToggle.addEventListener("change", () => {
-  try {
-    localStorage.setItem("datamind-skip-confirm", skipConfirmToggle.checked ? "on" : "off");
-  } catch (error) {
-  }
-});
+/* The concise accuracy disclaimer is static in index.html. */

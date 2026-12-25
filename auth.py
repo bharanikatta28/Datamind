@@ -27,6 +27,8 @@ def required_role(method: str, path: str) -> str:
     path = path.rstrip("/") or "/"
     if path == "/admin" or path.startswith("/admin/"):
         return "admin"
+    if path == "/settings/ai-analysis":
+        return "admin"
     if path == "/tables/delete" or (method == "DELETE" and path.startswith("/tables")):
         return "admin"
     if path.startswith("/import/"):
@@ -101,7 +103,69 @@ def _authenticate(header: str):
 
 
 SESSION_SECONDS = 8 * 3600
-_sessions = {}
+_sessions = {}  # token -> (name, stored secret, expires at, last used)
+_name_failures = {}
+_header_failures = {}  # (address, name) -> times
+_requests = {}
+MAX_SESSIONS_PER_USER = 5
+MAX_SESSIONS = 5000
+MAX_NAME_FAILURES = 10  # per account, from any address, in 10 minutes
+
+
+def _setting(name, default):
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _prune(now=None):
+    """Keeps the in-memory tables from growing without limit."""
+    now = now or time.time()
+    idle = _setting("DATAMIND_SESSION_IDLE_SECONDS", 3600)
+    for token, entry in list(_sessions.items()):
+        if entry[2] < now or entry[3] + idle < now:
+            _sessions.pop(token, None)
+    for table, window in ((_failures, 600), (_name_failures, 600), (_header_failures, 600), (_requests, 60)):
+        for key, times in list(table.items()):
+            if not times or times[-1] < now - window:
+                table.pop(key, None)
+    for key, until in list(_locked.items()):
+        if until < now:
+            _locked.pop(key, None)
+
+
+def _client_wait(client):
+    return _locked.get(client, 0) - time.time()
+
+
+def _record_failure(client, name):
+    """Counts a wrong password. Returns attempts left for this address (0 = locked)."""
+    now = time.time()
+    _name_failures[name] = [t for t in _name_failures.get(name, []) if t > now - 600][-MAX_NAME_FAILURES:] + [now]
+    recent = [t for t in _failures.get(client, []) if t > now - 600] + [now]
+    if len(recent) >= MAX_FAILURES:
+        _failures.pop(client, None)
+        _locked[client] = now + LOCK_SECONDS
+        return 0
+    _failures[client] = recent
+    return MAX_FAILURES - len(recent)
+
+
+def _name_blocked(name):
+    return len([t for t in _name_failures.get(name, []) if t > time.time() - 600]) >= MAX_NAME_FAILURES
+
+
+def _rate_limited(user, path):
+    """Seconds to wait if this user sends expensive requests too quickly, else 0."""
+    if path not in ("/ask", "/chat", "/approve", "/chat/confirm") and not path.startswith("/import/"):
+        return 0
+    now, limit = time.time(), _setting("DATAMIND_RATE_LIMIT_PER_MINUTE", 60)
+    recent = [t for t in _requests.get(user, []) if t > now - 60]
+    if len(recent) >= limit:
+        return int(recent[0] + 60 - now) + 1
+    _requests[user] = recent + [now]
+    return 0
 _failures = {}
 _locked = {}
 MAX_FAILURES = 3  # the third wrong password locks sign-in
@@ -126,18 +190,22 @@ def _fingerprint(name):
 
 
 def _session(token):
+    _prune()
     entry = _sessions.get(token)
-    if not entry or entry[2] < time.time():
+    if not entry:
         return None, None
     account = _fingerprint(entry[0])
     if not account or account[0] != entry[1]:
+        _sessions.pop(token, None)
         return None, None
+    _sessions[token] = (*entry[:3], time.time())
     return entry[0], account[1]
 
 
 async def _sign_in(request):
     client = request.client.host if request.client else ""
-    wait = _locked.get(client, 0) - time.time()
+    _prune()
+    wait = _client_wait(client)
     if wait > 0:
         return _locked_response(int(wait) + 1)
     try:
@@ -146,28 +214,30 @@ async def _sign_in(request):
         name = str(data["username"])
     except Exception:
         return JSONResponse({"detail": "Enter a username and password."}, status_code=400)
+    if _name_blocked(name):
+        return _locked_response(600)
     header = "Basic " + base64.b64encode(pair.encode()).decode()
     role, _ = await run_in_threadpool(_authenticate, header)
     if role is None:
-        # Read the list after the await, so parallel guesses are all counted.
-        recent = [t for t in _failures.get(client, []) if t > time.time() - 600]
-        recent.append(time.time())
-        if len(recent) >= MAX_FAILURES:
-            _failures.pop(client, None)
-            _locked[client] = time.time() + LOCK_SECONDS
+        # Counted after the await, so parallel guesses are all included.
+        left = _record_failure(client, name)
+        if not left:
             return _locked_response(LOCK_SECONDS)
-        _failures[client] = recent
-        return JSONResponse(
-            {"detail": "Wrong username or password.",
-             "attempts_left": MAX_FAILURES - len(recent)},
-            status_code=401,
-        )
+        return JSONResponse({"detail": "Wrong username or password.", "attempts_left": left},
+                            status_code=401)
     account = await run_in_threadpool(_fingerprint, name)
     token = secrets.token_urlsafe(32)
-    _sessions[token] = (name, account[0], time.time() + SESSION_SECONDS)
+    mine = sorted((t for t, e in _sessions.items() if e[0] == name), key=lambda t: _sessions[t][3])
+    for old in mine[:max(0, len(mine) - MAX_SESSIONS_PER_USER + 1)]:
+        _sessions.pop(old, None)
+    while len(_sessions) >= MAX_SESSIONS:
+        _sessions.pop(min(_sessions, key=lambda t: _sessions[t][3]), None)
+    _sessions[token] = (name, account[0], time.time() + SESSION_SECONDS, time.time())
     response = JSONResponse({"ok": True})
     response.set_cookie("dm_session", token, max_age=SESSION_SECONDS, httponly=True,
-                        samesite="strict", secure=request.url.scheme == "https")
+                        samesite="strict",
+                        secure=request.url.scheme == "https"
+                        or os.getenv("DATAMIND_SECURE_COOKIES", "").casefold() == "true")
     return response
 
 
@@ -190,8 +260,16 @@ async def require_login(request, call_next):
         response.delete_cookie("dm_session")
         return response
     header = request.headers.get("authorization", "")
-    role, required = await run_in_threadpool(_authenticate, header)
     name = _credentials(header)[0]
+    client = request.client.host if request.client else ""
+    if name is not None and (_name_blocked(name) or len(
+            [t for t in _header_failures.get((client, name), []) if t > time.time() - 600]) >= MAX_NAME_FAILURES):
+        return _locked_response(600)
+    role, required = await run_in_threadpool(_authenticate, header)
+    if name is not None and role is None and required:
+        now = time.time()  # Basic auth guesses are limited too
+        for table, key in ((_header_failures, (client, name)), (_name_failures, name)):
+            table[key] = table.get(key, [])[-MAX_NAME_FAILURES:] + [now]
     if role is None and request.cookies.get("dm_session"):
         name, role = await run_in_threadpool(_session, request.cookies["dm_session"])
     if not required:
@@ -204,6 +282,10 @@ async def require_login(request, call_next):
             return RedirectResponse("/login", status_code=303)
         challenge = {} if "sec-fetch-mode" in request.headers else {"WWW-Authenticate": "Basic"}
         return JSONResponse({"detail": "Login required."}, status_code=401, headers=challenge)
+    wait = _rate_limited(name, path)
+    if wait:
+        return JSONResponse({"detail": f"Too many requests. Wait {wait} seconds.", "retry_after": wait},
+                            status_code=429, headers={"Retry-After": str(wait)})
     request.state.role = role
     request.state.user = name
     needed = required_role(request.method, path)

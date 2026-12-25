@@ -2238,15 +2238,73 @@ a.sidebar-button[hidden] { display: none; }
 
 
 
-.skip-confirm { position: fixed; top: 12px; right: 20px; z-index: 20; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border: 1px solid var(--line, var(--border)); border-radius: 999px; background: var(--card); color: var(--text); font-size: 13px; cursor: pointer; user-select: none; }
-.skip-confirm input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.skip-track { position: relative; width: 34px; height: 18px; border-radius: 999px; background: var(--card); transition: background .15s; }
-.skip-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--card); transition: transform .15s; }
-.skip-confirm input:checked + .skip-track { background: var(--primary); }
-.skip-confirm input:checked + .skip-track::after { transform: translateX(16px); }
-.skip-confirm input:focus-visible + .skip-track { outline: 2px solid var(--primary); outline-offset: 2px; }
-.skip-state { min-width: 24px; font-weight: 600; }
-.skip-state::before { content: "Off"; }
-.skip-confirm input:checked ~ .skip-state::before { content: "On"; }
-:root[data-theme="dark"] .skip-confirm { background: var(--bg); color: var(--text); border-color: var(--border); }
-.main-panel .conversation { padding-top: 56px; }
+/* Settings controls are kept inside the Settings dialog, never over the chat. */
+.main-panel .conversation { padding-top: 20px; }
+
+/* UI polish: calmer light canvas and reliable assistant/composer visibility. */
+:root[data-theme="light"] .welcome {
+  background: #FBFDFF;
+  border-color: #DCE5EF;
+}
+.ag-welcome { position: relative; z-index: 1; flex: 0 0 auto; }
+.composer-area { padding: 12px 0 18px; }
+.composer { min-height: 54px; }
+.composer textarea { min-width: 0; }
+.status, .ai-sharing-note {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin: 7px 0 0;
+  padding: 0 8px;
+  box-sizing: border-box;
+  text-align: center;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.status:empty, .ai-sharing-note:empty { display: none; }
+.ai-sharing-note {
+  color: var(--muted);
+  font-size: 11px;
+}
+@media (max-width: 700px) {
+  .composer-area { padding: 10px 12px max(14px, env(safe-area-inset-bottom)); }
+  .status, .ai-sharing-note { font-size: 10px; }
+}
+
+/* Mascot layout correction: centered, larger, and never clipped. */
+.welcome{align-items:center;text-align:center;overflow:visible}
+.welcome-eyebrow{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:0}
+.welcome h1,.welcome > p{width:100%;text-align:center}
+.ag-welcome{align-self:center}
+@media(max-width:700px){.welcome{padding:26px 20px}.ag-welcome .ag{width:200px;height:140px}}
+
+
+/* Keep live status announcements accessible without showing transient messages
+   beneath the composer; the fixed accuracy disclaimer occupies that space. */
+.composer-area .status.sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  min-height: 0 !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+.composer-area .ai-sharing-note {
+  width: 100%;
+  margin: 7px auto 0;
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 700px) {
+  .composer-area .ai-sharing-note { font-size: 10px; }
+}

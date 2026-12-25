@@ -45,6 +45,14 @@ from agents.sql_guard import BLOCKED_PLACEHOLDER, contains_sql, without_sql
 
 logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent
+try:
+    _runtime_settings = json.loads((BASE_DIR / "datamind_runtime_settings.json").read_text(encoding="utf-8"))
+    if isinstance(_runtime_settings.get("allow_ai_analysis"), bool):
+        os.environ["DATAMIND_ALLOW_AI_ANALYSIS"] = (
+            "true" if _runtime_settings["allow_ai_analysis"] else "false"
+        )
+except (OSError, ValueError, AttributeError):
+    pass
 OUTPUT_DIR = BASE_DIR / "output"
 STATIC_DIR = BASE_DIR / "static"
 TEMPLATE_PATH = BASE_DIR / "templates" / "index.html"
@@ -95,9 +103,38 @@ class RenameChatRequest(BaseModel):
     title: str = Field(min_length=1, max_length=120)
 
 
+class AIAnalysisSettingRequest(BaseModel):
+    enabled: bool
+
+
 def _identity(http):
     state = getattr(http, "state", None)
     return getattr(state, "user", None), getattr(state, "role", None) == "admin"
+
+
+def _can_manage_ai_analysis(http):
+    """Only admins may change AI data-sharing; local unauthenticated owner is allowed."""
+    _, is_admin = _identity(http)
+    if is_admin:
+        return True
+    client = getattr(http, "client", None)
+    local_client = bool(client and client.host in ("127.0.0.1", "::1"))
+    unauthenticated_local = getattr(getattr(http, "state", None), "user", None) is None
+    return local_client and unauthenticated_local and "x-forwarded-for" not in http.headers
+
+
+def _ai_analysis_enabled():
+    return os.getenv("DATAMIND_ALLOW_AI_ANALYSIS", "false").strip().casefold() == "true"
+
+
+def _save_ai_analysis_setting(enabled: bool):
+    """Persist the app-wide feature flag so Settings survives a server restart."""
+    settings_path = BASE_DIR / "datamind_runtime_settings.json"
+    temporary_path = settings_path.with_suffix(".json.tmp")
+    payload = json.dumps({"allow_ai_analysis": bool(enabled)}, indent=2) + "\n"
+    temporary_path.write_text(payload, encoding="utf-8")
+    os.replace(temporary_path, settings_path)
+    os.environ["DATAMIND_ALLOW_AI_ANALYSIS"] = "true" if enabled else "false"
 
 
 def _require_owner(thread_id, http):
@@ -491,6 +528,31 @@ def delete_database_tables(request: DropTablesRequest):
         content=result,
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/privacy")
+def privacy():
+    return {"ai_data_analysis": _ai_analysis_enabled()}
+
+
+@app.get("/settings")
+def get_application_settings(http: Request):
+    return {
+        "allow_ai_analysis": _ai_analysis_enabled(),
+        "can_manage_ai_analysis": _can_manage_ai_analysis(http),
+    }
+
+
+@app.post("/settings/ai-analysis")
+def update_ai_analysis_setting(request: AIAnalysisSettingRequest, http: Request):
+    if not _can_manage_ai_analysis(http):
+        raise HTTPException(status_code=403, detail="Only an administrator can change AI Analysis.")
+    try:
+        _save_ai_analysis_setting(request.enabled)
+    except OSError as exc:
+        logger.exception("Could not persist AI Analysis setting")
+        raise HTTPException(status_code=500, detail="Could not save the AI Analysis setting.") from exc
+    return {"allow_ai_analysis": _ai_analysis_enabled()}
 
 
 @app.get("/health")

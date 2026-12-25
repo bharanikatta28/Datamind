@@ -265,7 +265,7 @@ class ProductionAgentTests(unittest.TestCase):
             include_summary=True,
         )
         self.assertEqual(rev["metrics"]["total_revenue"], 150.0)
-        self.assertEqual(exp["metrics"]["total_expenses"], 50.0)
+        self.assertNotIn("total_expenses", exp["metrics"])  # unit costs are never summed
 
 
 if __name__ == "__main__":
