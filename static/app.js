@@ -1841,6 +1841,19 @@ function disableClarificationTemplates() {
   }
 }
 
+// Welcome suggestions use the same send pipeline as a typed question.
+const welcomeSuggestions = document.getElementById("welcome");
+if (welcomeSuggestions) {
+  welcomeSuggestions.addEventListener("click", (event) => {
+    const chip = event.target.closest("[data-question]");
+    if (!chip || isSending || isLoadingChat) return;
+    const question = chip.dataset.question;
+    input.value = question;
+    input.style.height = "auto";
+    sendMessage(question);
+  });
+}
+
 form.addEventListener("submit", (event) => {
   event.preventDefault();
   const message = input.value;

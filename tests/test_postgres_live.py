@@ -23,7 +23,11 @@ def engine():
     if inspect(engine).has_schema("datamind_auth"):
         pytest.fail("datamind_auth already exists. Use an empty test database.")
     with engine.begin() as conn:
+        conn.execute(text("DROP SCHEMA IF EXISTS dm_schema_b CASCADE"))
         conn.execute(text("DROP TABLE IF EXISTS dm_live_customers"))
+        conn.execute(text("CREATE SCHEMA dm_schema_b"))
+        conn.execute(text("CREATE TABLE dm_schema_b.dm_live_orders (order_id INTEGER PRIMARY KEY, amount NUMERIC, placed_at DATE)"))
+        conn.execute(text("CREATE VIEW dm_schema_b.dm_order_totals AS SELECT amount FROM dm_schema_b.dm_live_orders"))
         conn.execute(text("CREATE TABLE dm_live_customers (id SERIAL PRIMARY KEY, email TEXT, "
                           "phone TEXT, city TEXT, joined DATE, spend NUMERIC)"))
         conn.execute(text("INSERT INTO dm_live_customers (email, phone, city, joined, spend) VALUES "
@@ -34,6 +38,7 @@ def engine():
     schema_discovery.invalidate_schema_cache()
     with engine.begin() as conn:
         conn.execute(text("DROP TABLE IF EXISTS dm_live_customers"))
+        conn.execute(text("DROP SCHEMA IF EXISTS dm_schema_b CASCADE"))
         conn.execute(text("DROP SCHEMA IF EXISTS datamind_auth CASCADE"))
 
 
@@ -55,6 +60,20 @@ def test_quality_queries_and_error_codes(engine, monkeypatch):
     except Exception as error:
         assert "a@example.com" in str(error)
         assert "a@example.com" not in safe_feedback(error)
+
+
+def test_schema_discovery_multiple_schemas_and_views(engine, monkeypatch):
+    monkeypatch.setattr(schema_discovery, "engine", engine)
+    schema = schema_discovery.discover_schema(force_refresh=True)
+    assert "public.dm_live_customers" in schema
+    assert "dm_schema_b.dm_live_orders" in schema
+    assert "dm_schema_b.dm_order_totals" in schema
+    assert schema["dm_schema_b.dm_live_orders"]["object_type"] == "table"
+    assert schema["dm_schema_b.dm_order_totals"]["object_type"] == "view"
+    assert {c["name"] for c in schema["dm_schema_b.dm_live_orders"]["columns"]} == {
+        "order_id", "amount", "placed_at"
+    }
+    assert schema["dm_schema_b.dm_live_orders"]["primary_keys"] == ["order_id"]
 
 
 def test_user_store_and_schema_is_hidden(engine, monkeypatch):

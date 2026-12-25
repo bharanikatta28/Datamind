@@ -1576,18 +1576,35 @@ def route_after_query_plan(state: AgentState):
 
 def sql_node(state: AgentState):
 
+    # Always pass the discovered, permission-filtered metadata (including
+    # schema-qualified relation names and object types) into SQL generation.
+    schema = state.get("schema") or permission_service.filter_schema(discover_schema())
+    previous_sql = state.get("sql", "")
     result = sql_agent.run(
         question=state["question"],
         intent=state["intent"],
-        schema=state["schema"],
+        schema=schema,
         context="\n".join(filter(None, [state.get("conversation_context", ""),
                                     state.get("financial_plan", {}).get("hint", "")])),
-        previous_sql=state.get("sql", ""),
+        previous_sql=previous_sql,
         correction_feedback=state.get("sql_error", ""),
         execution_plan=state.get("execution_plan", {}),
     )
 
+    # A retry must make progress. Re-running an identical statement wastes
+    # attempts and can loop on deterministic parser/catalog failures.
+    normalise = lambda value: re.sub(r"\s+", " ", str(value or "")).strip().rstrip(";").casefold()
+    if previous_sql and normalise(result.sql) == normalise(previous_sql):
+        return {
+            "sql": previous_sql,
+            "sql_error": (
+                "SQL generation repeated the same failed query. "
+                "No database execution was attempted; please clarify the table or columns."
+            ),
+            "sql_attempts": MAX_SQL_ATTEMPTS,
+        }
     return {
+        "schema": schema,
         "sql": result.sql,
         "sql_explanation": result.explanation,
         "sql_attempts": state.get("sql_attempts", 0) + 1,

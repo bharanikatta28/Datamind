@@ -84,3 +84,13 @@
   .main-panel .conversation #welcome > .ag-welcome { height: 150px; margin-bottom: 12px; }
   .main-panel .conversation #welcome > .ag-welcome > .ag { width: 218px; }
 }
+
+/* Empty-chat welcome and quick prompts */
+.main-panel .conversation #welcome { gap: 10px; padding: 28px 22px; }
+.main-panel .conversation #welcome h1 { margin: 0; font-size: clamp(28px, 3vw, 38px); }
+.main-panel .conversation #welcome h2 { margin: 0; max-width: 720px; font-size: clamp(18px, 2vw, 23px); font-weight: 600; line-height: 1.35; }
+.main-panel .conversation #welcome > p { margin: 0; color: var(--muted); }
+.welcome-suggestions { display:flex; flex-wrap:wrap; justify-content:center; gap:10px; width:100%; max-width:760px; margin-top:14px; }
+.suggestion-chip { appearance:none; border:1px solid rgba(56,189,248,.38); border-radius:999px; padding:10px 16px; background:rgba(22,119,210,.10); color:var(--text); font-family:inherit; font-size:13px; font-weight:600; line-height:1.2; cursor:pointer; transition:background .18s ease,border-color .18s ease,transform .18s ease; }
+.suggestion-chip:hover,.suggestion-chip:focus-visible { background:rgba(56,189,248,.19); border-color:#38BDF8; transform:translateY(-1px); outline:none; }
+@media(max-width:600px){.welcome-suggestions{gap:8px}.suggestion-chip{padding:9px 12px;font-size:12px}}

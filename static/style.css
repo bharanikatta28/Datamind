@@ -2308,3 +2308,89 @@ a.sidebar-button[hidden] { display: none; }
 @media (max-width: 700px) {
   .composer-area .ai-sharing-note { font-size: 10px; }
 }
+
+
+/* DataMind welcome icon: database with lightning bolt */
+.welcome-db-icon {
+  width: 76px;
+  height: 76px;
+  background: #1689ed;
+  border-radius: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 auto 24px;
+  flex-shrink: 0;
+}
+
+.welcome-db-icon svg {
+  width: 46px;
+  height: 46px;
+  display: block;
+}
+/* Force DataMind welcome icon to display */
+#conversation #welcome .welcome-db-icon {
+    display: flex !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    width: 76px !important;
+    height: 76px !important;
+    min-width: 76px;
+    min-height: 76px;
+    margin: 0 auto 24px !important;
+    background-color: #1689ed !important;
+    border-radius: 22px !important;
+    align-items: center !important;
+    justify-content: center !important;
+    flex-shrink: 0 !important;
+}
+
+#conversation #welcome .welcome-db-icon svg {
+    display: block !important;
+    visibility: visible !important;
+    width: 46px !important;
+    height: 46px !important;
+    opacity: 1 !important;
+}
+
+#conversation #welcome .welcome-db-icon svg path {
+    stroke: #ffffff !important;
+}
+
+/* DataMind welcome icon: final visibility and layout fix */
+#conversation #welcome .welcome-db-icon {
+  display: flex !important;
+  position: relative !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  width: 76px !important;
+  height: 76px !important;
+  min-width: 76px !important;
+  min-height: 76px !important;
+  margin: 0 auto 24px !important;
+  padding: 0 !important;
+  flex: 0 0 76px !important;
+  align-items: center !important;
+  justify-content: center !important;
+  overflow: visible !important;
+  border: 0 !important;
+  border-radius: 22px !important;
+  background: #1689ed !important;
+}
+#conversation #welcome .welcome-db-icon svg {
+  display: block !important;
+  width: 46px !important;
+  height: 46px !important;
+  max-width: none !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  overflow: visible !important;
+}
+#conversation #welcome .welcome-db-icon svg g,
+#conversation #welcome .welcome-db-icon svg path {
+  fill: none !important;
+  stroke: #fff !important;
+  stroke-width: 3.5 !important;
+  stroke-linecap: round !important;
+  stroke-linejoin: round !important;
+}
