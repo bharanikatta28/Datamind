@@ -439,8 +439,10 @@ def _chart_url(chart_path):
 
 
 from analytics_tools.routes import router as insights_router
+from analytics_tools.advanced import router as advanced_router
 
 app.include_router(insights_router)
+app.include_router(advanced_router)
 
 from admin_routes import router as admin_router
 

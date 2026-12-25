@@ -104,6 +104,17 @@ local chat memory, never for business data.)
 - `POST /import/approve` - Confirm a validated file import.
 - `GET /insights/summary`, `/insights/report.xlsx` and `/insights/report.pdf` - Build a local business report for `table`, `date_column`, `amount_column`, and optional `period` (`daily`, `weekly`, `monthly`, `quarterly`, or `annual`; defaults to `monthly`). Reports need at least 7 days, 6 weeks, 6 months, 4 quarters, or 2 years respectively. PostgreSQL performs the period bucketing and aggregation (dates or amounts saved as text are grouped in PostgreSQL and then read inside this app, without changing the table); generated Excel/PDF files include an executive summary, KPIs, trends, chart, observations, risks and recommendations. Analyst role or higher is required. The **Reports** button in the sidebar calls these.
 - `GET /insights/export.csv` and `GET /insights/export.xlsx` - Export every record of one `table` (only columns the access policy allows; analyst role or higher). CSV is streamed in batches; Excel is limited to 1,048,575 rows. Records never go to the LLM.
+- `GET /advanced/performance` - Read PostgreSQL `pg_stat_statements` when the DBA has enabled it; otherwise returns setup instructions.
+- `GET /advanced/index-recommendations` - Find foreign-key columns without a matching leading index and suggest (not execute) index DDL.
+- `GET /advanced/query-plan?sql=...` - Run plain PostgreSQL `EXPLAIN` for one permitted SELECT; the query itself is not executed.
+- `GET /advanced/lineage?sql=...` - Extract source tables and referenced columns from one permitted SELECT.
+- `GET /advanced/anomalies?table=...&date_column=...&amount_column=...` - Detect period outliers using median absolute deviation over PostgreSQL aggregates.
+- `GET /advanced/compare?table=...&group_column=...&amount_column=...` - Compare grouped business segments using PostgreSQL aggregation.
+- `GET /advanced/recommendations?...` and `GET /advanced/alerts/check?...` - Return rule-based observations and on-demand alerts from aggregate trends.
+- `POST /advanced/what-if` - Calculate a hypothetical revenue/cost/expense scenario from user-supplied assumptions; does not change database data.
+- `POST /advanced/schema/snapshot` and `GET /advanced/schema/changes` - Save a local schema metadata snapshot and compare it with the current PostgreSQL schema.
+
+Advanced analytics operate on aggregates or metadata and do not send database rows to an LLM. Alerts are on-demand; scheduled notifications require a scheduler or notification integration. Index suggestions are heuristic and must be reviewed before applying.
 
 The existing `/ask` and `/approve` endpoints remain available for compatibility.
 
