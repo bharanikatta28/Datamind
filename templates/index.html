@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/style.css?v=datamind-icon-fix-2">
   <link rel="stylesheet" href="/static/agent.css?v=welcome-minimal-1">
   <link rel="stylesheet" href="/static/theme.css?v=welcome-minimal-1">
+  <link rel="stylesheet" href="/static/welcome.css?v=charts-1">
   <script src="/static/theme.js?v=settings-three-switches-2"></script>
 </head>
 <body>
@@ -203,7 +204,7 @@
 
     <section class="main-panel">
       <section id="conversation" class="conversation" aria-label="Conversation">
-        <div id="welcome" class="welcome">
+        <div id="welcome" class="welcome home">
           <div class="welcome-db-icon" aria-hidden="true">
             <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
               <g stroke="white" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
@@ -214,9 +215,9 @@
               </g>
             </svg>
           </div>
-          <h1>Welcome to DataMind</h1>
-          <h2>Turn your data into insights.</h2>
-          <p>Ask anything about your database — from business analysis to data visualization, and more.</p>
+          <h1><span class="w" style="--i:0">Welcome</span> <span class="w" style="--i:1">to</span> <span class="w" style="--i:2">DataMind</span></h1>
+          <h2><span class="w" style="--i:3">Your</span> <span class="w" style="--i:4">data</span> <span class="w" style="--i:5">,</span> <span class="w" style="--i:6">Your</span> <span class="w" style="--i:7">questions</span> <span class="w" style="--i:8">,</span> <span class="w" style="--i:9">Clear</span> <span class="w" style="--i:10">Answers.</span></h2>
+          <p><span class="w" style="--i:11">Explore</span> <span class="w" style="--i:12">your</span> <span class="w" style="--i:13">Data</span> <span class="w" style="--i:14">through</span> <span class="w" style="--i:15">simple,</span> <span class="w" style="--i:16">everyday</span> <span class="w" style="--i:17">conversations.</span></p>
         </div>
         <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
         <div id="typing-indicator" class="typing-indicator" role="status" aria-live="polite" hidden>
@@ -238,7 +239,7 @@
           </button>
         </form>
         <p id="status" class="status sr-only" role="status" aria-live="polite"></p>
-        <p id="ai-sharing-note" class="ai-sharing-note" role="note">AI-generated results may be inaccurate. Please verify important calculations before making business decisions.</p>
+        <p id="ai-sharing-note" class="ai-sharing-note" role="note">Generated results may be inaccurate. Please verify important calculations before making business decisions.</p>
       </footer>
     </section>
   </main>

@@ -1,140 +1,50 @@
-/* Empty-chat welcome screen: type only, no icon, no suggestion options. */
+/* Welcome screen: words appear one by one over business charts. */
 .main-panel #conversation #welcome.home {
-  position: relative;
-  isolation: isolate;
-  flex: 1 0 auto;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 18px;
-  width: 100%;
-  min-height: 320px;
-  margin: 0;
-  padding: 48px 24px;
-  text-align: center;
+  position: relative; isolation: isolate; overflow: hidden;
+  flex: 1 0 auto; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 16px;
+  width: 100%; min-height: 440px; margin: 0; padding: 48px 24px;
+  text-align: center; border-radius: 24px;
 }
 .main-panel #conversation #welcome.home[hidden] { display: none; }
 
-/* A faint table grid, fading outwards: a quiet nod to the data underneath. */
+/* Background: business dashboard charts */
 .main-panel #conversation #welcome.home::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background-image:
-    linear-gradient(to right, var(--border) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--border) 1px, transparent 1px);
-  background-size: 120px 40px;
-  background-position: center;
-  opacity: .7;
-  -webkit-mask-image: radial-gradient(closest-side, #000, transparent);
-  mask-image: radial-gradient(closest-side, #000, transparent);
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  background: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20120%20120%27%20fill%3D%27none%27%20stroke-width%3D%2718%27%3E%3Ccircle%20cx%3D%2760%27%20cy%3D%2760%27%20r%3D%2745%27%20stroke%3D%27%232563EB%27%20stroke-opacity%3D%27.18%27/%3E%3Cpath%20d%3D%27M60%2015a45%2045%200%200%201%2039%2067.5%27%20stroke%3D%27%230D9488%27%20stroke-opacity%3D%27.45%27/%3E%3C/svg%3E") left 6% top 10% / 110px no-repeat,
+    url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20120%20120%27%20fill%3D%27none%27%20stroke-width%3D%2718%27%3E%3Ccircle%20cx%3D%2760%27%20cy%3D%2760%27%20r%3D%2745%27%20stroke%3D%27%232563EB%27%20stroke-opacity%3D%27.18%27/%3E%3Cpath%20d%3D%27M60%2015a45%2045%200%200%201%2039%2067.5%27%20stroke%3D%27%230D9488%27%20stroke-opacity%3D%27.45%27/%3E%3C/svg%3E") right 6% top 16% / 80px no-repeat,
+    url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20860%20400%27%20preserveAspectRatio%3D%27none%27%3E%3Cpath%20d%3D%27M0%2080H860M0%20180H860M0%20280H860M0%20380H860%27%20stroke%3D%27%2364748B%27%20stroke-opacity%3D%27.18%27%20fill%3D%27none%27/%3E%3Cg%20fill%3D%27%232563EB%27%20fill-opacity%3D%27.13%27%3E%3Crect%20x%3D%2740%27%20y%3D%27320%27%20width%3D%2734%27%20height%3D%2760%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27102%27%20y%3D%27285%27%20width%3D%2734%27%20height%3D%2795%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27164%27%20y%3D%27300%27%20width%3D%2734%27%20height%3D%2780%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27226%27%20y%3D%27250%27%20width%3D%2734%27%20height%3D%27130%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27288%27%20y%3D%27265%27%20width%3D%2734%27%20height%3D%27115%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27350%27%20y%3D%27215%27%20width%3D%2734%27%20height%3D%27165%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27412%27%20y%3D%27230%27%20width%3D%2734%27%20height%3D%27150%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27474%27%20y%3D%27175%27%20width%3D%2734%27%20height%3D%27205%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27536%27%20y%3D%27190%27%20width%3D%2734%27%20height%3D%27190%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27598%27%20y%3D%27130%27%20width%3D%2734%27%20height%3D%27250%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27660%27%20y%3D%27145%27%20width%3D%2734%27%20height%3D%27235%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27722%27%20y%3D%2780%27%20width%3D%2734%27%20height%3D%27300%27%20rx%3D%274%27/%3E%3Crect%20x%3D%27784%27%20y%3D%2750%27%20width%3D%2734%27%20height%3D%27330%27%20rx%3D%274%27/%3E%3C/g%3E%3Cpolyline%20points%3D%2757%2C290%20119%2C255%20181%2C265%20243%2C215%20305%2C225%20367%2C175%20429%2C190%20491%2C135%20553%2C148%20615%2C92%20677%2C105%20739%2C48%20801%2C22%27%20fill%3D%27none%27%20stroke%3D%27%230D9488%27%20stroke-opacity%3D%27.6%27%20stroke-width%3D%273%27/%3E%3C/svg%3E") center bottom / 100% 75% no-repeat;
+  animation: home-chart-in 1.4s ease-out both;
 }
+
+.main-panel #conversation #welcome.home .welcome-db-icon {
+  display: grid; place-items: center; width: 72px; height: 72px; border-radius: 20px;
+  background: linear-gradient(135deg, #2563EB, #7C3AED);
+  box-shadow: 0 12px 30px rgba(37,99,235,.35);
+  animation: home-rise .7s ease-out both;
+}
+.main-panel #conversation #welcome.home .welcome-db-icon svg { width: 44px; height: 44px; }
+
+/* Text: words appear one by one */
 .main-panel #conversation #welcome.home h1 {
-  margin: 0;
-  max-width: 16ch;
-  color: var(--text);
-  font-size: clamp(34px, 5.2vw, 60px);
-  font-weight: 700;
-  line-height: 1.08;
-  letter-spacing: -.03em;
-  text-wrap: balance;
+  margin: 0; color: var(--text); font-size: clamp(34px, 5vw, 58px); font-weight: 800; line-height: 1.15;
+}
+.main-panel #conversation #welcome.home h2 {
+  margin: 0; color: var(--text); font-size: clamp(18px, 2.2vw, 24px); font-weight: 600;
 }
 .main-panel #conversation #welcome.home p {
-  margin: 0;
-  max-width: 46ch;
-  color: var(--muted);
-  font-size: clamp(15px, 1.6vw, 18px);
-  line-height: 1.6;
-  text-wrap: balance;
+  margin: 0; max-width: 46ch; color: var(--muted); font-size: clamp(15px, 1.6vw, 18px);
+}
+.main-panel #conversation #welcome.home .w {
+  display: inline-block;
+  animation: home-rise .5s ease-out both;
+  animation-delay: calc(var(--i) * .16s + .2s);
 }
 
-/* ---- Decorations: data shapes around the greeting (no icons, no buttons) ---- */
-.main-panel #conversation #welcome.home {
-  min-height: 440px;
-  padding-bottom: 130px;
-}
-
-/* Grid with a few filled cells, like rows being picked out of a table. */
-.main-panel #conversation #welcome.home::before {
-  background-image:
-    linear-gradient(rgba(37,99,235,.14), rgba(37,99,235,.14)),
-    linear-gradient(rgba(37,99,235,.08), rgba(37,99,235,.08)),
-    linear-gradient(rgba(37,99,235,.11), rgba(37,99,235,.11)),
-    linear-gradient(rgba(37,99,235,.07), rgba(37,99,235,.07)),
-    linear-gradient(to right, var(--border) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--border) 1px, transparent 1px);
-  background-size: 120px 40px, 120px 40px, 120px 40px, 120px 40px, 120px 40px, 120px 40px;
-  background-position:
-    calc(50% - 300px) calc(50% - 120px),
-    calc(50% + 300px) calc(50% - 80px),
-    calc(50% + 240px) calc(50% + 80px),
-    calc(50% - 360px) calc(50% + 40px),
-    center, center;
-  background-repeat: no-repeat, no-repeat, no-repeat, no-repeat, repeat, repeat;
-  opacity: 1;
-  -webkit-mask-image: radial-gradient(closest-side, #000 45%, transparent);
-  mask-image: radial-gradient(closest-side, #000 45%, transparent);
-}
-
-/* Bar chart with a trend line along the bottom. */
-.main-panel #conversation #welcome.home::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  bottom: 12px;
-  z-index: -1;
-  width: min(640px, 90%);
-  height: 120px;
-  transform: translateX(-50%);
-  pointer-events: none;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 640 120' preserveAspectRatio='none'%3E%3Cg fill='%232563EB' fill-opacity='.16'%3E%3Crect x='20' y='86' width='36' height='32' rx='5'/%3E%3Crect x='76' y='72' width='36' height='46' rx='5'/%3E%3Crect x='132' y='80' width='36' height='38' rx='5'/%3E%3Crect x='188' y='62' width='36' height='56' rx='5'/%3E%3Crect x='244' y='70' width='36' height='48' rx='5'/%3E%3Crect x='300' y='54' width='36' height='64' rx='5'/%3E%3Crect x='356' y='64' width='36' height='54' rx='5'/%3E%3Crect x='412' y='44' width='36' height='74' rx='5'/%3E%3Crect x='468' y='50' width='36' height='68' rx='5'/%3E%3Crect x='524' y='32' width='36' height='86' rx='5'/%3E%3Crect x='580' y='22' width='36' height='96' rx='5'/%3E%3C/g%3E%3Cpolyline points='38,70 94,56 150,64 206,46 262,54 318,38 374,48 430,28 486,34 542,16 598,7' fill='none' stroke='%232563EB' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M0 119H640' stroke='%2394A3B8' stroke-opacity='.5'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
-  animation: home-chart-in .9s ease-out both;
-}
-
-/* Short two-tone rule under the title. */
-.main-panel #conversation #welcome.home h1::after {
-  content: "";
-  display: block;
-  width: 96px;
-  height: 5px;
-  margin: 18px auto 0;
-  border-radius: 99px;
-  background: linear-gradient(to right, var(--primary) 0 68%, transparent 68% 76%, var(--muted) 76%);
-}
-
-@keyframes home-chart-in {
-  from { clip-path: inset(0 100% 0 0); }
-  to   { clip-path: inset(0 0 0 0); }
-}
-@media (max-width: 700px) {
-  .main-panel #conversation #welcome.home { min-height: 400px; padding-bottom: 110px; }
-  .main-panel #conversation #welcome.home::after { height: 80px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .main-panel #conversation #welcome.home::after { animation: none; }
-}
-
-/* ---- New writing style: serif heading typed out once ---- */
-.main-panel #conversation #welcome.home h1 {
-  max-width: none;
-  font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
-  font-size: clamp(34px, 4.6vw, 56px);
-  font-style: italic;
-  letter-spacing: 0;
-  animation: home-type 1.4s steps(28, end) both;
-}
-.main-panel #conversation #welcome.home p {
-  font-family: Georgia, "Times New Roman", serif;
-  font-size: clamp(16px, 1.7vw, 20px);
-}
-@keyframes home-type {
-  from { clip-path: inset(0 100% 0 0); }
-  to   { clip-path: inset(0 -4% 0 0); }
-}
+@keyframes home-rise { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
+@keyframes home-chart-in { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
 
 @media (prefers-reduced-motion: reduce) {
-  .main-panel #conversation #welcome.home h1 { animation: none; }
+  .main-panel #conversation #welcome.home *,
+  .main-panel #conversation #welcome.home::before { animation: none; }
 }
