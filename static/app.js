@@ -27,6 +27,12 @@ const databaseTablesDialog = document.getElementById("database-tables-dialog");
 const closeTablesDialogButton = document.getElementById("close-tables-dialog");
 const refreshTablesButton = document.getElementById("refresh-tables-button");
 const uploadDataButton = document.getElementById("upload-data-button");
+const savedAnalysesButton = document.getElementById("saved-analyses-button");
+const savedAnalysesDialog = document.getElementById("saved-analyses-dialog");
+const closeSavedAnalysesDialogButton = document.getElementById("close-saved-analyses-dialog");
+const savedAnalysesList = document.getElementById("saved-analyses-list");
+const savedAnalysesStatus = document.getElementById("saved-analyses-status");
+const savedAnalysisDetail = document.getElementById("saved-analysis-detail");
 const fileImportDialog = document.getElementById("file-import-dialog");
 const closeImportDialogButton = document.getElementById("close-import-dialog");
 const fileImportForm = document.getElementById("file-import-form");
@@ -46,6 +52,8 @@ const tablesStatus = document.getElementById("tables-status");
 const databaseTableList = document.getElementById("database-table-list");
 
 let pendingQuestion = "";
+let activeJobId = "";
+let pendingRequest = null;
 let isSending = false;
 let isEditingPrompt = false;
 let approvalPending = false;
@@ -140,6 +148,8 @@ async function saveChatTranscript() {
       entries,
       pendingQuestion,
       clarificationAttempts,
+      activeJobId,
+      pendingRequest,
     });
     transaction.oncomplete = resolve;
     transaction.onerror = () => reject(
@@ -200,6 +210,17 @@ async function clearChatTranscripts() {
     );
   });
 }
+
+// Expose only the local-data purge required by the sign-out control.
+// Server-side history remains owner-scoped and is not deleted by this action.
+window.datamindClearLocalChatData = async function () {
+  await clearChatTranscripts();
+  try {
+    localStorage.removeItem("datamind-current-thread");
+  } catch (error) {
+    // IndexedDB is cleared even when browser storage is unavailable.
+  }
+};
 
 function applyTheme(theme) {
   const appliedTheme = theme === "dark" ? "dark" : "light";
@@ -329,8 +350,8 @@ aiAnalysisToggle?.addEventListener("change", async () => {
     if (!response.ok) throw new Error(formatApiError(payload, "Could not update AI Analysis."));
     aiAnalysisToggle.checked = Boolean(payload.allow_ai_analysis);
     setSettingsStatus(aiAnalysisToggle.checked
-      ? "AI Analysis is ON. Selected rows may be sent to the configured AI model."
-      : "AI Analysis is OFF. Table rows will not be sent for AI analysis.");
+      ? "Private Data Analysis is ON. Calculations stay inside DataMind; no database rows are sent to an AI model."
+      : "Private Data Analysis is OFF. The extra local table-analysis workflow is disabled.");
   } catch (error) {
     aiAnalysisToggle.checked = !requestedValue;
     setSettingsStatus(error.message || "Could not update AI Analysis.", true);
@@ -467,6 +488,8 @@ function setComposerLocked(locked) {
 
 function resetChatState() {
   pendingQuestion = "";
+  activeJobId = "";
+  pendingRequest = null;
   clarificationAttempts = 0;
   recentContext = [];
   pendingWriteQuestion = "";
@@ -476,11 +499,88 @@ function resetChatState() {
   setComposerLocked(false);
 }
 
+function normalizeChatQuestion(value) {
+  return String(value || "").trim().replace(/\s+/g, " ").toLocaleLowerCase();
+}
+
+function mergeTranscriptWithServerHistory(localEntries, history) {
+  const entries = (Array.isArray(localEntries) ? localEntries : []).map((entry) => ({ ...entry }));
+  const matchedUserIndexes = new Set();
+
+  for (const turn of Array.isArray(history) ? history : []) {
+    const question = String(turn.question || "");
+    const normalized = normalizeChatQuestion(question);
+    let userIndex = entries.findIndex((entry, index) =>
+      entry.role === "user"
+      && !matchedUserIndexes.has(index)
+      && normalizeChatQuestion(entry.text) === normalized,
+    );
+
+    if (userIndex < 0) {
+      const saved = turn.result || null;
+      entries.push({ role: "user", text: question });
+      entries.push({
+        role: "assistant",
+        text: saved?.response || saved?.answer || turn.memory_response
+          || "No saved result for this question. Ask it again to see it.",
+        ...(saved ? { result: saved } : {}),
+        ...(saved?.pending_approval ? {
+          approval: { pending: saved.pending_approval, question },
+        } : {}),
+      });
+      continue;
+    }
+
+    matchedUserIndexes.add(userIndex);
+    let nextUserIndex = entries.findIndex((entry, index) => index > userIndex && entry.role === "user");
+    if (nextUserIndex < 0) nextUserIndex = entries.length;
+    const existingAssistantIndex = entries.findIndex((entry, index) =>
+      index > userIndex && index < nextUserIndex && entry.role === "assistant",
+    );
+    const saved = turn.result || null;
+    if (existingAssistantIndex < 0) {
+      entries.splice(nextUserIndex, 0, {
+        role: "assistant",
+        text: saved?.response || saved?.answer || turn.memory_response
+          || "No saved result for this question. Ask it again to see it.",
+        ...(saved ? { result: saved } : {}),
+        ...(saved?.pending_approval ? {
+          approval: { pending: saved.pending_approval, question },
+        } : {}),
+      });
+    } else {
+      const existingAssistant = entries[existingAssistantIndex];
+      if (saved && !existingAssistant.result) existingAssistant.result = saved;
+      if (saved?.pending_approval && !existingAssistant.approval) {
+        existingAssistant.approval = { pending: saved.pending_approval, question };
+      }
+    }
+  }
+  return entries;
+}
+
+function lastUserMessageIsUnanswered(entries = activeTranscript) {
+  const lastUserIndex = entries.map((entry) => entry.role).lastIndexOf("user");
+  if (lastUserIndex < 0) return false;
+  return !entries.slice(lastUserIndex + 1).some((entry) => entry.role === "assistant");
+}
+
+async function getLatestThreadJob(selectedThreadId) {
+  const response = await fetch(
+    `/chat/threads/${encodeURIComponent(selectedThreadId)}/latest-job`,
+    { cache: "no-store", credentials: "same-origin" },
+  );
+  const payload = await readApiPayload(response);
+  if (!response.ok) throw new Error(formatApiError(payload, "Could not restore the pending request."));
+  return payload.job || null;
+}
+
 async function openRecentChat(selectedThreadId) {
   if (isSending || isImporting) {
     return;
   }
   const loadId = ++chatLoadId;
+  let recoveryAction = null;
   isLoadingChat = true;
   try {
     threadId = selectedThreadId;
@@ -498,22 +598,33 @@ async function openRecentChat(selectedThreadId) {
     try {
       const response = await fetch(
         `/chat/history/${encodeURIComponent(selectedThreadId)}`,
+        { cache: "no-store", credentials: "same-origin" },
       );
       const payload = await response.json();
       if (!response.ok) {
+        // The server is authoritative for chat ownership. A local IndexedDB
+        // copy must never override an authentication/authorization failure.
+        if ([401, 403, 404].includes(response.status)) {
+          await deleteChatTranscript(selectedThreadId).catch(() => {});
+          try {
+            if (localStorage.getItem("datamind-current-thread") === selectedThreadId) {
+              localStorage.removeItem("datamind-current-thread");
+            }
+          } catch (storageError) {
+            // The server denial still remains authoritative.
+          }
+        }
         throw new Error(formatApiError(payload, "Could not load this chat."));
       }
       history = payload.history || [];
     } catch (error) {
-      if (!cachedChat) {
-        throw error;
-      }
+      // Do not fall back to cached content on network/server errors either:
+      // cached transcript ownership cannot be re-established offline.
+      throw error;
     }
-    if (loadId !== chatLoadId) {
-      return;
-    }
+    if (loadId !== chatLoadId) return;
 
-    const entries = cachedChat && Array.isArray(cachedChat.entries)
+    const localEntries = cachedChat && Array.isArray(cachedChat.entries)
       ? cachedChat.entries
       : [];
     if (cachedChat) {
@@ -521,52 +632,120 @@ async function openRecentChat(selectedThreadId) {
       clarificationAttempts = Number.isInteger(cachedChat.clarificationAttempts)
         ? cachedChat.clarificationAttempts
         : 0;
+      activeJobId = cachedChat.activeJobId || "";
+      pendingRequest = cachedChat.pendingRequest || null;
     }
-    const savedQuestions = entries.filter((entry) => entry.role === "user").length;
-    for (const turn of history.slice(savedQuestions)) {
-      const saved = turn.result;
-      entries.push(
-        { role: "user", text: turn.question },
-        {
-          role: "assistant",
-          text: saved?.answer || saved?.response || turn.memory_response
-            || "No saved result for this question. Ask it again to see it.",
-          ...(saved ? { result: saved } : {}),
-        },
-      );
-    }
-
+    const entries = mergeTranscriptWithServerHistory(localEntries, history);
     activeTranscript = entries;
     for (const entry of entries) {
       const content = addMessage(entry.role, entry.text, false);
-      if (entry.result) {
-        addResultCard(content, entry.result, false);
-      }
-      if (entry.template) {
-        addClarificationTemplate(content, false);
-      }
+      if (entry.result) addResultCard(content, entry.result, false);
       if (entry.approval) {
         approvalPending = true;
         pendingWriteQuestion = entry.approval.question || "";
         addApprovalCard(content, entry.approval.pending, selectedThreadId);
       }
-      if (entry.role === "user") {
-        rememberContext(entry.text);
+      if (entry.role === "user") rememberContext(entry.text);
+    }
+
+    // Always check the server once when opening a chat. The browser may have
+    // navigated away before its IndexedDB write completed, so the server job
+    // is the authoritative source for whether work is still pending.
+    {
+      try {
+        const latestJob = await getLatestThreadJob(selectedThreadId);
+        if (latestJob?.status === "queued" || latestJob?.status === "running") {
+          activeJobId = latestJob.job_id;
+          pendingRequest = null;
+          const lastUser = entries.filter((entry) => entry.role === "user").at(-1);
+          const displayQuestion = cachedChat?.pendingRequest?.displayQuestion
+            || latestJob.question;
+          if (!lastUser || normalizeChatQuestion(lastUser.text) !== normalizeChatQuestion(displayQuestion)) {
+            addMessage("user", displayQuestion, false);
+            activeTranscript.push({ role: "user", text: displayQuestion });
+          }
+          recoveryAction = { type: "job", job: latestJob, threadId: selectedThreadId };
+        } else if (latestJob?.status === "completed") {
+          // Normally the completed turn is already in chat history. Fetch the
+          // stored result only if a cache/history race left the last prompt open.
+          let lastUser = activeTranscript.filter((entry) => entry.role === "user").at(-1);
+          const displayQuestion = cachedChat?.pendingRequest?.displayQuestion
+            || latestJob.question;
+          if (!lastUser || normalizeChatQuestion(lastUser.text) !== normalizeChatQuestion(displayQuestion)) {
+            addMessage("user", displayQuestion, false);
+            activeTranscript.push({ role: "user", text: displayQuestion });
+          }
+          if (lastUserMessageIsUnanswered(activeTranscript)) {
+            const resultResponse = await fetch(`/ask/jobs/${encodeURIComponent(latestJob.job_id)}`, {
+              cache: "no-store", credentials: "same-origin",
+            });
+            const resultPayload = await readApiPayload(resultResponse);
+            if (!resultResponse.ok) {
+              throw new Error(formatApiError(resultPayload, "Could not restore the completed answer."));
+            }
+            const result = resultPayload.result;
+            const content = addMessage(
+              "assistant",
+              result?.response || result?.answer || "Your analysis is ready.",
+            );
+            if (result && (result.rows?.length || result.chart_url || Object.keys(result.metrics || {}).length)) {
+              addResultCard(content, result);
+            }
+          }
+          activeJobId = "";
+          pendingRequest = null;
+        } else if (latestJob?.status === "failed") {
+          const lastUser = entries.filter((entry) => entry.role === "user").at(-1);
+          if (!lastUser || normalizeChatQuestion(lastUser.text) !== normalizeChatQuestion(latestJob.question)) {
+            addMessage("user", latestJob.question, false);
+            activeTranscript.push({ role: "user", text: latestJob.question });
+          }
+          if (lastUserMessageIsUnanswered(activeTranscript)) {
+            addMessage("assistant", `I couldn't complete that request: ${latestJob.error || "Please try again."}`);
+          }
+          activeJobId = "";
+          pendingRequest = null;
+        } else if (pendingRequest) {
+          // The page may have navigated before the start request reached the server.
+          recoveryAction = { type: "request", request: pendingRequest, threadId: selectedThreadId };
+        } else {
+          activeJobId = "";
+        }
+      } catch (error) {
+        chatCacheStatus.textContent = `Pending request status could not be restored: ${error.message}`;
+        if (activeJobId) {
+          recoveryAction = { type: "job", job: { job_id: activeJobId }, threadId: selectedThreadId };
+        } else if (pendingRequest) {
+          recoveryAction = { type: "request", request: pendingRequest, threadId: selectedThreadId };
+        }
       }
     }
+
     setComposerLocked(approvalPending);
     welcome.hidden = messages.childElementCount > 0;
     status.textContent = approvalPending
       ? "Review the operation and confirm or cancel it."
+      : recoveryAction ? "Your answer is still being prepared. Reconnecting…"
       : messages.childElementCount ? "" : "This chat has no saved messages.";
     setActiveRecentChat();
     scrollToLatest();
+    scheduleChatSave();
   } catch (error) {
     recentChatsStatus.textContent = `Could not open this chat: ${error.message}`;
     status.textContent = recentChatsStatus.textContent;
   } finally {
     if (loadId === chatLoadId) {
       isLoadingChat = false;
+      if (recoveryAction) {
+        window.setTimeout(() => {
+          if (recoveryAction.threadId !== threadId) return;
+          if (recoveryAction.type === "job") {
+            void resumeChatJob(recoveryAction.job, recoveryAction.threadId);
+          } else {
+            void resumePendingChatRequest(recoveryAction.request, recoveryAction.threadId);
+          }
+        }, 0);
+      }
     }
   }
 }
@@ -754,114 +933,66 @@ function editPrompt(article, paragraph, editButton) {
   });
 }
 
-function addClarificationTemplate(content, record = true) {
-  const section = document.createElement("section");
-  section.className = "clarification-template";
 
-  const heading = document.createElement("h3");
-  heading.textContent = "Let's make the question clearer";
-
-  const explanation = document.createElement("p");
-  explanation.textContent =
-    "I still need more detail after your last refinement. Fill in what you know; leave optional fields blank.";
-
-  const form = document.createElement("form");
-  form.className = "clarification-form";
-
-  function addTextField(labelText, placeholder, maxLength, required = false) {
-    const label = document.createElement("label");
-    label.textContent = labelText;
-    const field = document.createElement("textarea");
-    field.rows = 2;
-    field.maxLength = maxLength;
-    field.placeholder = placeholder;
-    field.required = required;
-    form.append(label, field);
-    return field;
-  }
-
-  const goalField = addTextField(
-    "What do you want to find or understand?",
-    "e.g. total revenue, top customers, or low stock",
-    400,
-    true,
-  );
-  const dataField = addTextField(
-    "Which table, field, or subject should I use?",
-    "e.g. orders and order date; leave blank if unsure",
-    300,
-  );
-  const filterField = addTextField(
-    "Any filters or time period?",
-    "e.g. only completed orders from this year",
-    300,
-  );
-
-  const outputLabel = document.createElement("label");
-  outputLabel.textContent = "How should I present the result?";
-  const outputField = document.createElement("select");
-  for (const [value, labelText] of [
-    ["concise", "Concise answer"],
-    ["table", "Table of results"],
-    ["summary", "Summary or calculation"],
-    ["chart", "Chart, if the data supports one"],
-  ]) {
-    const option = document.createElement("option");
-    option.value = value;
-    option.textContent = labelText;
-    outputField.appendChild(option);
-  }
-  form.append(outputLabel, outputField);
-
-  const submit = document.createElement("button");
-  submit.type = "submit";
-  submit.className = "clarification-submit";
-  submit.textContent = "Send clarified question";
-  form.appendChild(submit);
-
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    if (isSending || !form.reportValidity()) {
-      return;
-    }
-    const details = [
-      `Goal: ${goalField.value.trim()}`,
-      dataField.value.trim()
-        ? `Data or fields: ${dataField.value.trim()}`
-        : "",
-      filterField.value.trim()
-        ? `Filters or time period: ${filterField.value.trim()}`
-        : "",
-      `Preferred output: ${outputField.options[outputField.selectedIndex].text}`,
-    ].filter(Boolean);
-    submit.disabled = true;
-    sendMessage(details.join("\n"));
-  });
-
-  section.append(heading, explanation, form);
-  content.appendChild(section);
-
-  if (record) {
-    const lastEntry = activeTranscript[activeTranscript.length - 1];
-    if (lastEntry && lastEntry.role === "assistant") {
-      lastEntry.template = true;
-      scheduleChatSave();
-    }
-  }
+function isPercentageLabel(label) {
+  const words = String(label).toLowerCase().replace(/[^a-z0-9]+/g, "_").split("_");
+  return words.some((word) => ["pct", "percent", "percentage", "margin"].includes(word));
 }
 
-function formatMetric(value, label) {
-  if (typeof value !== "number") {
-    return String(value);
-  }
+function isFinancialLabel(label) {
+  if (isPercentageLabel(label)) return false;
+  const words = String(label).toLowerCase().replace(/[^a-z0-9]+/g, "_").split("_");
+  return words.some((word) => [
+    "amount", "revenue", "sales", "cogs", "profit", "loss", "expense",
+    "expenses", "cost", "price", "income", "turnover", "payment",
+  ].includes(word));
+}
 
+function currencyFromRow(row) {
+  const value = row?.currency_code ?? row?.currency ?? row?.iso_currency_code ?? row?.currency_type;
+  if (value == null || !String(value).trim()) return "";
+  const code = String(value).trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(code) ? code : "";
+}
+
+function formatNumber(value, label, row = {}) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return String(value ?? "");
+  if (isPercentageLabel(label)) {
+    return `${new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value)}%`;
+  }
+  if (isFinancialLabel(label)) {
+    const currency = currencyFromRow(row);
+    if (currency) {
+      try {
+        return new Intl.NumberFormat(currency === "INR" ? "en-IN" : "en-US", {
+          style: "currency",
+          currency,
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }).format(value);
+      } catch (_) {
+        // An unsupported currency code is shown as a plain number, never INR by default.
+      }
+    }
+    return new Intl.NumberFormat(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(value);
+  }
   const formatted = new Intl.NumberFormat(undefined, {
     maximumFractionDigits: 2,
   }).format(value);
-  return label.includes("margin") ? `${formatted}%` : formatted;
+  return String(label).toLowerCase().includes("margin") ? `${formatted}%` : formatted;
 }
 
-function buildResultTable(columns, rows) {
+function formatMetric(value, label, rows = []) {
+  const currencies = new Set(rows.map(currencyFromRow).filter(Boolean));
+  const hasMissingCurrency = rows.some((row) => !currencyFromRow(row));
+  const currency = currencies.size === 1 && !hasMissingCurrency ? [...currencies][0] : "";
+  return formatNumber(value, label, currency ? { currency_code: currency } : {});
+}
+
+function buildResultTable(columns, rows, pagination = null) {
   const wrap = document.createElement("div");
   wrap.className = "result-table-wrap";
   const table = document.createElement("table");
@@ -877,7 +1008,6 @@ function buildResultTable(columns, rows) {
   const CHUNK = 1000;
   let rendered = 0;
   const outer = document.createElement("div");
-
   const moreButton = document.createElement("button");
   moreButton.type = "button";
   moreButton.className = "show-more-rows";
@@ -885,32 +1015,75 @@ function buildResultTable(columns, rows) {
   allButton.type = "button";
   allButton.className = "show-more-rows show-all-rows";
   allButton.textContent = `Show all ${rows.length.toLocaleString()} rows`;
+  const serverButton = document.createElement("button");
+  serverButton.type = "button";
+  serverButton.className = "show-more-rows server-next-page";
+  const pageStatus = document.createElement("p");
+  pageStatus.className = "row-count";
+  let nextPage = pagination?.page ? pagination.page + 1 : 2;
+  let serverHasMore = Boolean(
+    pagination?.query_id && pagination?.has_more && pagination?.stable_order !== false
+  );
+  let loadingPage = false;
 
+  function appendRow(row) {
+    const tr = body.insertRow();
+    for (const column of columns) {
+      tr.insertCell().textContent = row[column] == null
+        ? ""
+        : formatNumber(row[column], column, row);
+    }
+  }
   function renderChunk(showAll = false) {
     const end = showAll ? rows.length : Math.min(rendered + CHUNK, rows.length);
-    for (; rendered < end; rendered += 1) {
-      const row = rows[rendered];
-      const tr = body.insertRow();
-      for (const column of columns) {
-        tr.insertCell().textContent = row[column] == null ? "" : String(row[column]);
-      }
-    }
+    for (; rendered < end; rendered += 1) appendRow(rows[rendered]);
     if (rendered >= rows.length) {
       moreButton.hidden = true;
       allButton.hidden = true;
     } else {
-      moreButton.textContent =
-        `Showing ${rendered.toLocaleString()} of ${rows.length.toLocaleString()} rows. ` +
-        `Show next ${Math.min(CHUNK, rows.length - rendered).toLocaleString()}`;
+      moreButton.textContent = `Showing ${rendered.toLocaleString()} of ${rows.length.toLocaleString()} loaded rows. Show next ${Math.min(CHUNK, rows.length - rendered).toLocaleString()}`;
       allButton.hidden = false;
     }
   }
-
+  async function loadServerPage() {
+    if (!pagination?.query_id || loadingPage || !serverHasMore) return;
+    loadingPage = true;
+    serverButton.disabled = true;
+    serverButton.textContent = "Loading next page…";
+    try {
+      const response = await fetch(`/results/${encodeURIComponent(pagination.query_id)}/page?page=${nextPage}`);
+      const result = await readApiPayload(response);
+      if (!response.ok) throw new Error(formatApiError(result, "Could not load the next page."));
+      for (const row of result.rows || []) appendRow(row);
+      nextPage = result.page + 1;
+      serverHasMore = Boolean(result.has_more);
+      pageStatus.textContent = `Loaded page ${result.page}. ${result.rows.length.toLocaleString()} additional rows.`;
+      if (!serverHasMore) {
+        serverButton.hidden = true;
+        pageStatus.textContent += " No more rows.";
+      } else {
+        serverButton.textContent = `Load next ${pagination.page_size.toLocaleString()} rows from database`;
+      }
+    } catch (error) {
+      pageStatus.textContent = error.message || "Could not load the next page.";
+      serverButton.textContent = "Retry loading next page";
+    } finally {
+      loadingPage = false;
+      serverButton.disabled = false;
+    }
+  }
   moreButton.addEventListener("click", () => renderChunk(false));
   allButton.addEventListener("click", () => renderChunk(true));
+  serverButton.addEventListener("click", loadServerPage);
   renderChunk(false);
   wrap.appendChild(table);
-  outer.append(wrap, moreButton, allButton);
+  serverButton.hidden = !serverHasMore;
+  if (serverHasMore) {
+    serverButton.textContent = `Load next ${pagination.page_size.toLocaleString()} rows from database`;
+  } else if (pagination?.query_id && pagination?.has_more && pagination?.stable_order === false) {
+    pageStatus.textContent = "More rows exist, but this query has no selected stable ORDER BY column. Include the sort column in SELECT to enable database paging.";
+  }
+  outer.append(wrap, moreButton, allButton, serverButton, pageStatus);
   return outer;
 }
 
@@ -942,7 +1115,7 @@ function addResultCard(content, payload, record = true) {
 
       const metricValue = document.createElement("p");
       metricValue.className = "metric-value";
-      metricValue.textContent = formatMetric(value, label);
+      metricValue.textContent = formatMetric(value, label, payload.rows || []);
 
       metric.append(metricLabel, metricValue);
       grid.appendChild(metric);
@@ -994,13 +1167,14 @@ function addResultCard(content, payload, record = true) {
       : payload.rows.length;
     const returnedLabel = returnedRows === 1 ? "row" : "rows";
     const shownLabel = payload.rows.length === 1 ? "row" : "rows";
-    count.textContent = returnedRows === payload.rows.length
-      ? `${returnedRows} ${returnedLabel} returned.`
-      : `Showing ${payload.rows.length} ${shownLabel} of ` +
-        `${returnedRows} ${returnedLabel} returned.`;
+    count.textContent = payload.pagination?.query_id
+      ? `Showing the first ${payload.rows.length.toLocaleString()} ${shownLabel}; more rows are available from the database.`
+      : returnedRows === payload.rows.length
+        ? `${returnedRows} ${returnedLabel} returned.`
+        : `Showing ${payload.rows.length} ${shownLabel} of ${returnedRows} ${returnedLabel} returned.`;
     card.appendChild(count);
 
-    card.appendChild(buildResultTable(payload.columns, payload.rows));
+    card.appendChild(buildResultTable(payload.columns, payload.rows, payload.pagination || null));
   } else if (!payload.chart_url && !metricEntries.length && payload.sql) {
     const empty = document.createElement("p");
     empty.className = "analytics-message";
@@ -1039,6 +1213,50 @@ function addResultCard(content, payload, record = true) {
     card.appendChild(details);
   }
 
+  if (payload.sql || payload.rows?.length || Object.keys(payload.metrics || {}).length) {
+    const saveButton = document.createElement("button");
+    saveButton.type = "button";
+    saveButton.className = "show-more-rows save-analysis-button";
+    saveButton.textContent = "Save analysis";
+    saveButton.addEventListener("click", async () => {
+      saveButton.disabled = true;
+      saveButton.textContent = "Saving…";
+      try {
+        const response = await fetch("/analyses/saved", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            thread_id: threadId,
+            title: payload.question || "Saved analysis",
+            question: payload.question || "",
+            payload: {
+              question: payload.question || "",
+              response: payload.response || "",
+              answer: payload.answer || "",
+              analytics_message: payload.analytics_message || "",
+              metrics: payload.metrics || {},
+              columns: payload.columns || [],
+              rows: payload.rows || [],
+              sql: payload.sql || "",
+              chart_url: payload.chart_url || null,
+              chart_requested: Boolean(payload.chart_requested),
+              truncated: Boolean(payload.truncated),
+              pagination: payload.pagination || null,
+            },
+          }),
+        });
+        const result = await readApiPayload(response);
+        if (!response.ok) throw new Error(formatApiError(result, "Could not save this analysis."));
+        saveButton.textContent = "Saved";
+      } catch (error) {
+        saveButton.textContent = "Save analysis";
+        saveButton.disabled = false;
+        window.alert(error.message || "Could not save this analysis.");
+      }
+    });
+    card.appendChild(saveButton);
+  }
+
   content.appendChild(card);
   if (record) {
     const lastEntry = activeTranscript[activeTranscript.length - 1];
@@ -1055,14 +1273,14 @@ function analysisNote(shared) {
   const held = shared.withheld?.length
     ? ` Held back: ${shared.withheld.join(", ")}.`
     : "";
-  return `Shared with the AI: ${shared.rows_sampled} sample rows and totals over ` +
-    `${shared.rows_summarised} rows.${held}`;
+  return `Calculated locally from ${shared.rows_summarised} rows. No database rows or ` +
+    `query results were sent to an external AI model.${held}`;
 }
 
 function showAnalysis(card, analysis) {
   card.className = "result-card";
   const heading = document.createElement("h3");
-  heading.textContent = "AI analysis";
+  heading.textContent = "Private data analysis";
   const answer = document.createElement("p");
   answer.className = "analytics-message";
   answer.style.whiteSpace = "pre-wrap";
@@ -1682,164 +1900,273 @@ async function confirmImport() {
   }
 }
 
+function sleep(milliseconds) {
+  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+}
+
+async function pollChatJob(jobId) {
+  while (true) {
+    const response = await fetch(`/ask/jobs/${encodeURIComponent(jobId)}`, {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    const payload = await readApiPayload(response);
+    if (!response.ok) {
+      throw new Error(formatApiError(payload, "Could not reconnect to this request."));
+    }
+    if (payload.status === "completed") {
+      if (!payload.result || typeof payload.result !== "object") {
+        const error = new Error("The server completed the request but did not return a result.");
+        error.terminal = true;
+        throw error;
+      }
+      return payload.result;
+    }
+    if (payload.status === "failed") {
+      const error = new Error(payload.error || "The request could not be completed.");
+      error.terminal = true;
+      throw error;
+    }
+    await sleep(900);
+  }
+}
+
+async function submitAndWaitForChatJob(apiRequest) {
+  const response = await fetch("/ask/jobs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify(apiRequest),
+  });
+  const started = await readApiPayload(response);
+  if (!response.ok) {
+    throw new Error(formatApiError(started, "DataMind could not start this request."));
+  }
+  activeJobId = started.job_id;
+  threadId = started.thread_id || threadId;
+  saveCurrentThread();
+  pendingRequest = null;
+  await saveChatTranscript();
+  void loadRecentChats();
+  return pollChatJob(activeJobId);
+}
+
+function displayAskPayload(payload, question) {
+  if (payload.pending_approval) {
+    approvalPending = true;
+    pendingQuestion = "";
+    clarificationAttempts = 0;
+    pendingWriteQuestion = question;
+    const approvalMessage =
+      payload.pending_approval.action === "read"
+        ? "I've prepared a query for that. Take a look, and press Run query when you're happy with it. I won't fetch anything until then."
+        : payload.pending_approval.action === "rename_table"
+          ? "I can rename that table. Please check the details below. Nothing changes until you confirm."
+        : payload.pending_approval.action === "rename_column"
+          ? "I can rename that column. Please check the details below. Nothing changes until you confirm."
+        : payload.pending_approval.action === "drop_table"
+          ? "This will remove a whole table, so I want to be sure. The table and its data stay untouched until you confirm."
+        : "I've prepared this change. Please review it below. Nothing in your database changes until you confirm.";
+    const content = addMessage("assistant", approvalMessage);
+    addApprovalCard(content, payload.pending_approval, threadId);
+    rememberApproval(payload.pending_approval, question);
+    status.textContent = "Review the operation and confirm or cancel it.";
+    return;
+  }
+
+  if (payload.response) {
+    pendingQuestion = "";
+    clarificationAttempts = 0;
+    const content = addMessage("assistant", payload.response);
+    if (
+      (payload.rows?.length && payload.columns?.length)
+      || payload.tables_data?.length
+      || payload.chart_url
+      || Object.keys(payload.metrics || {}).length
+    ) {
+      addResultCard(content, payload);
+    } else {
+      scheduleChatSave();
+    }
+    status.textContent = "Ask me a data question when you're ready.";
+    return;
+  }
+
+  if (payload.clarification) {
+    pendingQuestion = question;
+    clarificationAttempts += 1;
+    const content = addMessage("assistant", payload.clarification);
+    scheduleChatSave();
+    status.textContent = "Reply to continue, or start a new chat.";
+    return;
+  }
+
+  if (
+    payload.answer
+    || payload.rows?.length
+    || payload.chart_url
+    || Object.keys(payload.metrics || {}).length
+  ) {
+    pendingQuestion = "";
+    clarificationAttempts = 0;
+    const content = addMessage("assistant", payload.answer || "Here are the results:");
+    addResultCard(content, payload);
+    status.textContent = "You can ask a follow-up or start a new chat.";
+    return;
+  }
+
+  addMessage("assistant", "I couldn't complete that request. Please try again.");
+  status.textContent = "Please try again.";
+}
+
+function setChatRequestBusy(busy) {
+  isSending = busy;
+  input.disabled = busy || approvalPending || Boolean(activeJobId || pendingRequest);
+  sendButton.disabled = busy || approvalPending || Boolean(activeJobId || pendingRequest);
+  newChatButton.disabled = busy;
+  uploadDataButton.disabled = busy || approvalPending;
+  if (busy) {
+    status.textContent = "Thinking...";
+    setTypingIndicator(true);
+  } else {
+    setTypingIndicator(false);
+  }
+}
+
+async function resumeChatJob(job, selectedThreadId) {
+  if (selectedThreadId !== threadId || isSending || isImporting) return;
+  activeJobId = job.job_id;
+  pendingRequest = null;
+  setChatRequestBusy(true);
+  await saveChatTranscript().catch(() => {});
+  try {
+    const result = await pollChatJob(activeJobId);
+    if (selectedThreadId !== threadId) return;
+    activeJobId = "";
+    pendingRequest = null;
+    displayAskPayload(result, job.question || "");
+    scheduleChatSave();
+  } catch (error) {
+    if (error.terminal) {
+      activeJobId = "";
+      pendingRequest = null;
+      addMessage("assistant", `I couldn't complete that request: ${error.message}`);
+      scheduleChatSave();
+      status.textContent = "Please try again.";
+    } else {
+      status.textContent = "Connection interrupted. Your analysis is still saved; reopen this chat to reconnect.";
+      chatCacheStatus.textContent = error.message;
+    }
+  } finally {
+    setChatRequestBusy(false);
+    if (!activeJobId && !pendingRequest) setComposerLocked(approvalPending);
+    else setComposerLocked(true);
+    input.focus();
+  }
+}
+
+async function resumePendingChatRequest(savedRequest, selectedThreadId) {
+  if (selectedThreadId !== threadId || isSending || isImporting || !savedRequest?.apiRequest) return;
+  pendingRequest = savedRequest;
+  setChatRequestBusy(true);
+  try {
+    const result = await submitAndWaitForChatJob(savedRequest.apiRequest);
+    if (selectedThreadId !== threadId) return;
+    activeJobId = "";
+    pendingRequest = null;
+    displayAskPayload(result, savedRequest.apiRequest.question || savedRequest.displayQuestion || "");
+    scheduleChatSave();
+  } catch (error) {
+    if (error.terminal) {
+      activeJobId = "";
+      pendingRequest = null;
+      addMessage("assistant", `I couldn't complete that request: ${error.message}`);
+      scheduleChatSave();
+      status.textContent = "Please try again.";
+    } else {
+      status.textContent = "The request is saved, but the connection could not be restored. Reopen this chat to retry.";
+      chatCacheStatus.textContent = error.message;
+    }
+  } finally {
+    setChatRequestBusy(false);
+    if (!activeJobId && !pendingRequest) setComposerLocked(approvalPending);
+    else setComposerLocked(true);
+    input.focus();
+  }
+}
+
 async function sendMessage(message) {
   const text = message.trim();
-  if (!text || isSending || isLoadingChat) {
+  if (!text || isSending || isLoadingChat || activeJobId || pendingRequest) {
     return;
   }
 
   addMessage("user", text);
   const previousPendingQuestion = pendingQuestion;
   const previousClarificationAttempts = clarificationAttempts;
-  let context = recentContext.slice(-3).join("\n").slice(-3000);
+  const context = recentContext.slice(-3).join("\n").slice(-3000);
   rememberContext(text);
-  const question = pendingQuestion
-    ? `${pendingQuestion}\n\nUser clarification: ${text}`
-    : text;
+  const question = text;
   pendingQuestion = "";
+  pendingRequest = {
+    displayQuestion: text,
+    apiRequest: {
+      question,
+      context,
+      thread_id: threadId,
+      skip_confirm: Boolean(skipConfirmToggle?.checked),
+    },
+    createdAt: Date.now(),
+  };
 
-  isSending = true;
-  input.disabled = true;
-  sendButton.disabled = true;
-  newChatButton.disabled = true;
-  uploadDataButton.disabled = true;
-  status.textContent = "Thinking...";
-  setTypingIndicator(true);
-
+  setChatRequestBusy(true);
   try {
-    const ask = () => fetch("/ask", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        question,
-        context,
-        thread_id: threadId,
-        skip_confirm: Boolean(skipConfirmToggle?.checked),
-      }),
-    });
-    let response = await ask();
-    if (response.status === 404) {
-      // The saved chat belongs to another account: continue in a new one.
-      threadId = crypto.randomUUID();
-      context = "";
-      saveCurrentThread();
-      response = await ask();
-    }
-    const payload = await readApiPayload(response);
-    if (!response.ok) {
-      throw new Error(formatApiError(payload, "The request failed."));
-    }
-
-    threadId = payload.thread_id || threadId;
-    saveCurrentThread();
-    await loadRecentChats();
-    disableClarificationTemplates();
-
-    if (payload.pending_approval) {
-      approvalPending = true;
-      pendingQuestion = "";
-      clarificationAttempts = 0;
-      pendingWriteQuestion = question;
-      const approvalMessage =
-        payload.pending_approval.action === "read"
-          ? "I've prepared a query for that. Take a look, and press Run query when you're happy with it. I won't fetch anything until then."
-          : payload.pending_approval.action === "rename_table"
-            ? "I can rename that table. Please check the details below. Nothing changes until you confirm."
-          : payload.pending_approval.action === "rename_column"
-            ? "I can rename that column. Please check the details below. Nothing changes until you confirm."
-            : payload.pending_approval.action === "drop_table"
-              ? "This will remove a whole table, so I want to be sure. The table and its data stay untouched until you confirm."
-              : "I've prepared this change. Please review it below. Nothing in your database changes until you confirm.";
-      const content = addMessage(
-        "assistant",
-        approvalMessage,
-      );
-      addApprovalCard(
-        content,
-        payload.pending_approval,
-        threadId,
-      );
-      rememberApproval(payload.pending_approval, question);
-      status.textContent =
-        "Review the operation and confirm or cancel it.";
-      return;
-    }
-
-    if (payload.response) {
-      pendingQuestion = "";
-      clarificationAttempts = 0;
-      const content = addMessage("assistant", payload.response);
-      if (
-        (payload.rows?.length && payload.columns?.length)
-        || payload.tables_data?.length
-        || payload.chart_url
-        || Object.keys(payload.metrics || {}).length
-      ) {
-        addResultCard(content, payload);
-      } else {
-        scheduleChatSave();
-      }
-      status.textContent = "Ask me a data question when you're ready.";
-      return;
-    }
-
-    if (payload.clarification) {
-      pendingQuestion = question;
-      clarificationAttempts += 1;
-      const content = addMessage("assistant", payload.clarification);
-      if (clarificationAttempts >= 2) {
-        addClarificationTemplate(content);
-      }
-      scheduleChatSave();
-      status.textContent = "Reply to continue, or start a new chat.";
-      return;
-    }
-
-    if (
-      payload.answer
-      || payload.rows?.length
-      || payload.chart_url
-      || Object.keys(payload.metrics || {}).length
-    ) {
-      pendingQuestion = "";
-      clarificationAttempts = 0;
-      const content = addMessage(
-        "assistant",
-        payload.answer || "Here are the results:",
-      );
-      addResultCard(content, payload);
-      status.textContent = "You can ask a follow-up or start a new chat.";
-    } else {
-      addMessage(
-        "assistant",
-        "I couldn't complete that request. Please try again.",
-      );
-      status.textContent = "Please try again.";
-    }
+    // Save the prompt and recoverable request before sending anything. If the
+    // user navigates to another page now, this chat can resume on return.
+    await saveChatTranscript();
+    const payload = await submitAndWaitForChatJob(pendingRequest.apiRequest);
+    activeJobId = "";
+    pendingRequest = null;
+    displayAskPayload(payload, question);
   } catch (error) {
-    pendingQuestion = previousPendingQuestion;
-    clarificationAttempts = previousClarificationAttempts;
-    recentContext.pop();
-    addMessage("assistant", `I couldn't complete that request: ${error.message}`);
-    status.textContent = "Please try again.";
+    if (error.terminal) {
+      activeJobId = "";
+      pendingRequest = null;
+      pendingQuestion = previousPendingQuestion;
+      clarificationAttempts = previousClarificationAttempts;
+      recentContext.pop();
+      addMessage("assistant", `I couldn't complete that request: ${error.message}`);
+      status.textContent = "Please try again.";
+      scheduleChatSave();
+    } else if (activeJobId || pendingRequest) {
+      // Do not create a false assistant failure. The durable job/request remains
+      // saved and will be resumed when this chat is opened again.
+      status.textContent = "Your analysis is still being processed. You can leave this page; DataMind will restore it when you return.";
+      chatCacheStatus.textContent = error.message;
+      scheduleChatSave();
+    } else {
+      pendingQuestion = previousPendingQuestion;
+      clarificationAttempts = previousClarificationAttempts;
+      recentContext.pop();
+      addMessage("assistant", `I couldn't start that request: ${error.message}`);
+      status.textContent = "Please try again.";
+      scheduleChatSave();
+    }
   } finally {
-    isSending = false;
-    setTypingIndicator(false);
-    input.disabled = approvalPending;
-    sendButton.disabled = approvalPending;
-    newChatButton.disabled = false;
-    uploadDataButton.disabled = approvalPending;
+    setChatRequestBusy(false);
+    if (!activeJobId && !pendingRequest) {
+      input.disabled = approvalPending;
+      sendButton.disabled = approvalPending;
+      uploadDataButton.disabled = approvalPending;
+    } else {
+      input.disabled = true;
+      sendButton.disabled = true;
+      uploadDataButton.disabled = true;
+    }
     input.focus();
   }
 }
 
-function disableClarificationTemplates() {
-  for (const field of messages.querySelectorAll(
-    ".clarification-form textarea, .clarification-form select, .clarification-form button",
-  )) {
-    field.disabled = true;
-  }
-}
 
 // Welcome suggestions use the same send pipeline as a typed question.
 const welcomeSuggestions = document.getElementById("welcome");
@@ -1997,11 +2324,94 @@ sidebarToggleButton.addEventListener("click", () => {
   sidebarToggleButton.title = collapsed ? "Expand sidebar" : "Collapse sidebar";
 });
 
+async function openSavedAnalyses() {
+  if (!savedAnalysesDialog.open) savedAnalysesDialog.showModal();
+  savedAnalysesStatus.textContent = "Loading saved analyses…";
+  savedAnalysesList.replaceChildren();
+  savedAnalysisDetail.hidden = true;
+  try {
+    const response = await fetch("/analyses/saved?limit=200");
+    const result = await readApiPayload(response);
+    if (!response.ok) throw new Error(formatApiError(result, "Could not load saved analyses."));
+    const analyses = result.analyses || [];
+    savedAnalysesStatus.textContent = analyses.length ? `${analyses.length} saved analyses.` : "No saved analyses yet.";
+    analyses.forEach((analysis) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "saved-analysis-item";
+      button.textContent = `${analysis.title} — ${analysis.created_at || ""}`;
+      button.addEventListener("click", () => loadSavedAnalysis(analysis.analysis_id));
+      savedAnalysesList.appendChild(button);
+    });
+  } catch (error) {
+    savedAnalysesStatus.textContent = error.message || "Could not load saved analyses.";
+  }
+}
+
+async function loadSavedAnalysis(analysisId) {
+  savedAnalysesStatus.textContent = "Loading analysis…";
+  try {
+    const response = await fetch(`/analyses/saved/${encodeURIComponent(analysisId)}`);
+    const saved = await readApiPayload(response);
+    if (!response.ok) throw new Error(formatApiError(saved, "Could not load this analysis."));
+    const payload = saved.payload || {};
+    savedAnalysisDetail.replaceChildren();
+    savedAnalysisDetail.hidden = false;
+    const heading = document.createElement("h3");
+    heading.textContent = saved.title || "Saved analysis";
+    const question = document.createElement("p");
+    question.className = "analytics-message";
+    question.textContent = payload.question || saved.question || "";
+    const answer = document.createElement("p");
+    answer.className = "analytics-message";
+    answer.textContent = payload.answer || payload.response || payload.analytics_message || "No response text was saved.";
+    savedAnalysisDetail.append(heading, question, answer);
+    if (payload.metrics && Object.keys(payload.metrics).length) {
+      const metrics = document.createElement("pre");
+      metrics.textContent = JSON.stringify(payload.metrics, null, 2);
+      savedAnalysisDetail.appendChild(metrics);
+    }
+    if (payload.columns?.length && payload.rows?.length) {
+      savedAnalysisDetail.appendChild(buildResultTable(payload.columns, payload.rows));
+    }
+    if (payload.sql) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "View saved SQL";
+      const sql = document.createElement("pre");
+      sql.textContent = payload.sql;
+      details.append(summary, sql);
+      savedAnalysisDetail.appendChild(details);
+    }
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "show-more-rows";
+    remove.textContent = "Delete saved analysis";
+    remove.addEventListener("click", async () => {
+      if (!window.confirm("Delete this saved analysis?")) return;
+      const deleted = await fetch(`/analyses/saved/${encodeURIComponent(analysisId)}`, { method: "DELETE" });
+      const body = await readApiPayload(deleted);
+      if (!deleted.ok) throw new Error(formatApiError(body, "Could not delete analysis."));
+      await openSavedAnalyses();
+    });
+    savedAnalysisDetail.appendChild(remove);
+    savedAnalysesStatus.textContent = "Saved analysis loaded.";
+  } catch (error) {
+    savedAnalysesStatus.textContent = error.message || "Could not load this analysis.";
+  }
+}
+
 recentChatsToggleButton.addEventListener("click", () => {
   const expanded = recentChatsToggleButton.getAttribute("aria-expanded") !== "true";
   recentChatsToggleButton.setAttribute("aria-expanded", String(expanded));
   recentChatList.hidden = !expanded;
   recentChatsEmpty.hidden = !expanded || recentChatList.childElementCount > 0;
+});
+
+savedAnalysesButton.addEventListener("click", openSavedAnalyses);
+closeSavedAnalysesDialogButton.addEventListener("click", () => savedAnalysesDialog.close());
+savedAnalysesDialog.addEventListener("click", (event) => {
+  if (event.target === savedAnalysesDialog) savedAnalysesDialog.close();
 });
 
 databaseTablesButton.addEventListener("click", () => showDatabaseTables(true));
@@ -2063,9 +2473,18 @@ importSheetSelect.addEventListener("change", () => {
 });
 
 saveCurrentThread();
-loadRecentChats().then(() => {
+loadRecentChats().then(async () => {
   if (recentChatList.querySelector(`[data-thread-id="${threadId}"]`)) {
     openRecentChat(threadId);
+    return;
+  }
+  // A prompt may have been saved locally before the server acknowledged its
+  // background job. Restore that cache even if the thread is not listed yet.
+  try {
+    const cached = await readChatTranscript(threadId);
+    if (cached) openRecentChat(threadId);
+  } catch (error) {
+    chatCacheStatus.textContent = `Could not restore the current chat: ${error.message}`;
   }
 });
 

@@ -171,14 +171,38 @@ def _analyse(rows, metric):
 
 def test_analytics_agent_never_guesses_money_columns():
     assert _analyse([{"age": 30}, {"age": 40}], "revenue")["metrics"] == {}
-    assert _analyse([{"revenue": 100, "unit_cost": 4}], "profit_loss")["metrics"] == {}
+    partial = _analyse([{"revenue": 100, "unit_cost": 4}], "profit_loss")
+    assert partial["metrics"] == {"total_revenue": 100.0}
+    assert "validated COGS" in partial["message"]
 
 
-def test_analytics_agent_profit_edge_cases():
-    result = _analyse([{"revenue": 100, "expenses": 60}, {"revenue": 500, "expenses": None}], "profit_loss")
-    assert result["metrics"] == {"revenue": 100, "expenses": 60, "profit": 40, "profit_margin": 40.0}
-    assert "1 rows missing" in result["message"]
-    assert "profit_margin" not in _analyse([{"revenue": 0, "expenses": 5}], "profit_loss")["metrics"]
+def test_analytics_agent_requires_separate_cogs_and_operating_expenses():
+    ambiguous = _analyse([{"revenue": 100, "expenses": 60}], "profit_loss")
+    assert ambiguous["metrics"] == {"total_revenue": 100.0}
+    assert "validated COGS" in ambiguous["message"]
+
+    gross = _analyse(
+        [{"revenue": 100, "cogs": 60}, {"revenue": 500, "cogs": 200}],
+        "profit_loss",
+    )
+    assert gross["metrics"]["gross_profit"] == 340.0
+    assert "net_profit" not in gross["metrics"]
+    assert "operating expenses" in gross["message"]
+
+    net = _analyse(
+        [{"revenue": 100, "cogs": 60, "operating_expenses": 10},
+         {"revenue": 500, "cogs": 200, "operating_expenses": 20}],
+        "profit_loss",
+    )
+    assert net["metrics"]["net_profit"] == 310.0
+
+    incomplete = _analyse(
+        [{"revenue": 100, "cogs": 60, "operating_expenses": 10},
+         {"revenue": 500, "cogs": None, "operating_expenses": 20}],
+        "profit_loss",
+    )
+    assert "gross_profit" not in incomplete["metrics"]
+    assert "net_profit" not in incomplete["metrics"]
 
 
 def test_analytics_agent_does_not_add_up_percentages_or_years():

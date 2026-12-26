@@ -2,11 +2,44 @@ from agents.cte_scope import is_cte_reference
 from agents.validation_agent import is_output_name_in_order_by
 from database import dialect as db
 import os
+import re
 from sqlglot import exp
 import sqlglot
 
 
 class PermissionService:
+    # Always hidden from natural-language query access. Add organization- and
+    # jurisdiction-specific restrictions through DATAMIND_DENIED_COLUMNS too.
+    DEFAULT_SENSITIVE_COLUMN_TOKENS = {
+        "password", "passwd", "pwd", "secret", "secrets", "ssn",
+        "aadhaar", "aadhar", "passport", "cvv", "pin_code_secure",
+        "apikey", "accesskey", "privatekey", "clientsecret",
+        "accesstoken", "refreshtoken", "sessiontoken", "pan",
+        "email", "phone", "mobile", "address", "dob", "birthdate",
+        "gender", "religion", "race", "ethnicity", "diagnosis", "medical",
+        "salary", "payroll", "wage",
+    }
+    DEFAULT_SENSITIVE_COMBINATIONS = {
+        ("api", "key"), ("private", "key"), ("client", "secret"),
+        ("access", "token"), ("refresh", "token"), ("session", "token"),
+        ("card", "number"), ("credit", "card"), ("bank", "account"),
+        ("account", "number"), ("social", "security", "number"),
+        ("tax", "id"), ("pan", "number"), ("e", "mail"),
+        ("date", "of", "birth"), ("birth", "date"),
+        ("customer", "name"), ("employee", "name"), ("full", "name"),
+        ("first", "name"), ("last", "name"), ("contact", "name"),
+        ("person", "name"),
+    }
+
+    @classmethod
+    def _is_default_sensitive_column(cls, column_name):
+        tokens = tuple(re.findall(r"[a-z0-9]+", str(column_name or "").casefold()))
+        if not tokens:
+            return False
+        token_set = set(tokens)
+        if token_set & cls.DEFAULT_SENSITIVE_COLUMN_TOKENS:
+            return True
+        return any(set(pattern).issubset(token_set) for pattern in cls.DEFAULT_SENSITIVE_COMBINATIONS)
     @staticmethod
     def _csv_setting(name):
         value = os.getenv(name, "")
@@ -58,6 +91,8 @@ class PermissionService:
 
         for column in tree.find_all(exp.Column):
             name = column.name.casefold()
+            if self._is_default_sensitive_column(name):
+                return {"allowed": False, "reason": "Access to a protected sensitive column is denied."}
             qualifier = column.table.casefold()
             table = table_aliases.get(qualifier, "")
             fully_qualified = f"{table}.{name}" if table else name
@@ -108,6 +143,8 @@ class PermissionService:
             allowed_cols = []
             for column in details.get("columns", []):
                 col_name = str(column.get("name", "")).casefold()
+                if self._is_default_sensitive_column(col_name):
+                    continue
                 fq_col = f"{table_key}.{col_name}"
                 short_fq_col = f"{short_table}.{col_name}"
                 if (
@@ -143,18 +180,25 @@ class PermissionService:
                 "foreign_keys": [
                     fk
                     for fk in details.get("foreign_keys", [])
-                    if all(
-                        str(col).casefold() in allowed_col_names
-                        for col in fk.get("columns", [])
-                    )
+                    if all(str(col).casefold() in allowed_col_names for col in fk.get("columns", []))
                     and (
                         str(fk.get("references", "")).casefold() not in denied_tables
                         and str(fk.get("references", "")).casefold().rsplit(".", 1)[-1] not in denied_tables
-                        and (
-                            not allowed_tables
-                            or str(fk.get("references", "")).casefold() in allowed_tables
-                            or str(fk.get("references", "")).casefold().rsplit(".", 1)[-1] in allowed_tables
-                        )
+                        and (not allowed_tables
+                             or str(fk.get("references", "")).casefold() in allowed_tables
+                             or str(fk.get("references", "")).casefold().rsplit(".", 1)[-1] in allowed_tables)
+                    )
+                ],
+                "inferred_foreign_keys": [
+                    fk
+                    for fk in details.get("inferred_foreign_keys", [])
+                    if all(str(col).casefold() in allowed_col_names for col in fk.get("columns", []))
+                    and (
+                        str(fk.get("references", "")).casefold() not in denied_tables
+                        and str(fk.get("references", "")).casefold().rsplit(".", 1)[-1] not in denied_tables
+                        and (not allowed_tables
+                             or str(fk.get("references", "")).casefold() in allowed_tables
+                             or str(fk.get("references", "")).casefold().rsplit(".", 1)[-1] in allowed_tables)
                     )
                 ],
             }
@@ -184,6 +228,8 @@ class PermissionService:
 
         for column_name in columns_to_check:
             column_name = str(column_name).casefold()
+            if self._is_default_sensitive_column(column_name):
+                return {"allowed": False, "reason": "Changes to a protected sensitive column are denied."}
             fq_col = f"{table}.{column_name}"
             short_fq_col = f"{short_table}.{column_name}"
             if (

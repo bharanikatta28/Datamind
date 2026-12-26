@@ -1,6 +1,7 @@
 import pytest
 from analytics_tools.semantic_finance import (
-    discover_financial_fields, financial_metric_gaps, build_period_financial_sql
+    discover_financial_fields, financial_metric_gaps, build_period_financial_sql,
+    build_financial_sql, build_financial_overview_sql,
 )
 
 def schema_a():
@@ -67,6 +68,8 @@ def test_period_sql_aggregates_and_separates_profit(period, trunc):
     assert "gross_profit" in sql and "net_profit" in sql
     assert "gross_margin_pct" in sql and "net_margin_pct" in sql
     assert "GROUP BY 1" in sql and "SUM(" in sql
+    assert "COUNT(*) FILTER (WHERE (\"amount\") IS NULL)" in sql
+    assert "ELSE NULL::numeric END" in sql
     assert '"ordered on"' in sql
 
 def test_invalid_period_rejected():
@@ -76,3 +79,38 @@ def test_invalid_period_rejected():
             revenue_expression="1", cogs_expression="1",
             operating_expense_expression="1", period="weekly",
         )
+
+
+def test_financial_sql_groups_by_currency_and_rejects_mixed_currency_coverage():
+    schema = {
+        "public.sales": {"columns": [
+            {"name": "revenue", "type": "NUMERIC"},
+            {"name": "cogs", "type": "NUMERIC"},
+            {"name": "currency_code", "type": "VARCHAR(3)"},
+        ]}
+    }
+    measures = {
+        "revenue": {"table": "public.sales", "column": "revenue"},
+        "cogs": {"table": "public.sales", "column": "cogs"},
+    }
+    sql = build_financial_sql(schema, measures, "gross_profit")
+    assert "currency_code" in sql
+    assert "GROUP BY 1" in sql
+    assert "CASE WHEN COUNT(*) FILTER (WHERE" in sql
+    assert "ELSE NULL::numeric END AS v" in sql
+
+    incomplete_schema = {
+        "public.sales": {"columns": [
+            {"name": "revenue", "type": "NUMERIC"},
+            {"name": "currency_code", "type": "VARCHAR(3)"},
+        ]},
+        "public.expenses": {"columns": [
+            {"name": "amount", "type": "NUMERIC"},
+        ]},
+    }
+    incomplete_measures = {
+        "revenue": {"table": "public.sales", "column": "revenue"},
+        "operating_expenses": {"table": "public.expenses", "column": "amount"},
+    }
+    with pytest.raises(ValueError, match="cannot safely combine"):
+        build_financial_overview_sql(incomplete_schema, incomplete_measures)

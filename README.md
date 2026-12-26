@@ -13,8 +13,9 @@ database mutations.
   and return all requested rows without an arbitrary row-count cap.
 - Inserts, updates, deletes, and table drops through chat require explicit
   confirmation before execution.
-- Database rows are processed locally. They reach the LLM only when a user clicks
-  **Allow** under a result (see "AI reading of data" below).
+- Database rows and query results stay inside the application. They are never
+  sent to Gemini, Groq, or another external LLM, including when Private Data
+  Analysis is enabled.
 - All table schemas are indexed locally; only schema metadata relevant to a
   question may be sent to the LLM for SQL generation or schema-grounded advice.
 - Schema matching uses a local sentence-transformer model. The model is
@@ -22,15 +23,20 @@ database mutations.
   are embedded locally and are not sent to an embedding service.
 - Schema-grounded answers may use the LLM's general knowledge, but do not
   claim database trends or values without locally computed results.
-- Chat memory is stored locally in SQLite and retrieved only within the same
-  chat thread. Relevant prior questions and safe assistant replies are used
-  as model context; database-backed answers and result rows are never stored
-  in SQLite or sent to the model as memory context.
-- To restore complete recent chats, the browser keeps a local IndexedDB display
-  cache on that device. Cached database results are sent back to the server
-  and model only through the **Allow** button. Deleting an individual chat or using Delete All Chats removes its
-  browser cache, SQLite memory, and chart files; clearing browser site data
-  also removes the local cache.
+- Conversation history is stored locally in SQLite and retrieved only within
+  the same chat thread. Context sent to an LLM is limited to the current
+  question, relevant prior questions, safe non-database replies and analytical
+  metadata. Database-backed result values and SQL result rows are not included.
+- The browser keeps a local IndexedDB display cache for recent chats on that
+  device. Cached database results are restored for display only; they are not
+  sent to an LLM. Deleting a chat removes its browser cache, SQLite memory and
+  chart files; clearing browser site data also removes the local cache.
+- Chat requests are stored as durable jobs in the local SQLite conversation
+  database before the analysis starts. The analysis continues on the server if
+  the user navigates to the Users page or closes the chat view. When the chat is
+  reopened, the browser reconnects to the existing job and restores its loading
+  indicator or completed answer. Queued/running jobs are re-queued after a
+  single-process server restart.
 
 ## Users and roles
 
@@ -89,9 +95,19 @@ local chat memory, never for business data.)
    python -m uvicorn web:app --reload
    ```
 
+Chat jobs use one background worker by default to avoid concurrent access
+to a local SQLite LangGraph checkpointer. Set `DATAMIND_CHAT_WORKERS` to a
+value up to `16` only after validating concurrency with your configured
+checkpoint backend. Run a single Uvicorn worker when using the built-in
+SQLite-backed job recovery; multiple application processes need a shared
+external job queue/worker for distributed execution.
+
 ## API
 
-- `POST /chat` - Send a conversational question.
+- `POST /chat` - Send a conversational question (synchronous compatibility endpoint).
+- `POST /ask/jobs` - Start a durable background chat request and return a job ID.
+- `GET /ask/jobs/{job_id}` - Poll a background request and retrieve its result.
+- `GET /chat/threads/{session_id}/latest-job` - Restore the latest request state when reopening a chat.
 - `GET /chat/history/{session_id}` - Retrieve metadata-only conversation history.
 - `POST /chat/confirm` - Confirm a pending database operation.
 - `POST /chat/cancel` - Cancel a pending database operation.
@@ -126,21 +142,23 @@ application permission checks, PostgreSQL read-only execution, local analytics,
 deterministic result verification, optional visualization, and local answer
 formatting. This flow does not send database rows or query results to the LLM.
 
-## AI reading of data
+## Private local table analysis
 
-Asking to analyse or summarise a table (for example "analyse the sales table")
-reads up to 5,000 rows and sends up to 50 sample rows, up to 30 columns and
-column summaries to the configured LLM provider. There is no extra permission
-prompt and no SQL confirmation for this. Other requests do not send records.
-Columns whose names look personal (email, phone, address, ids, account numbers,
-salary, person names) and columns blocked by the access policy are removed
-first; email addresses and long numbers inside other text are hidden. This is
-matching on names and patterns, so it can miss personal data stored under an
-unusual column name. AI Analysis is OFF by default. An administrator (or the
-local unauthenticated owner when running on localhost) can switch it ON or OFF
-in Settings. The switch updates `DATAMIND_ALLOW_AI_ANALYSIS` at runtime and
-persists the choice in the ignored `datamind_runtime_settings.json` file. When
-OFF, the table-analysis workflow refuses to send table rows to the AI provider.
+Asking to analyse a table (for example "analyse the sales table") reads up to
+5,000 rows inside the application and calculates summary statistics locally.
+It does not send sample rows, raw categorical values, complete query results,
+or database records to Gemini, Groq, or another external LLM. Only aggregate
+metadata such as row counts, numeric summaries, date ranges and distinct-value
+counts are used to write the local summary. Personal-looking columns and
+columns blocked by the access policy are excluded from the summary. Name-based
+personal-data detection is a defence-in-depth measure and cannot guarantee that
+all sensitive columns are identified, so configure `DATAMIND_DENIED_COLUMNS`
+for your schema. Private Data Analysis is OFF by default. An administrator (or
+the local unauthenticated owner when running on localhost) can switch it ON or
+OFF in Settings. The switch updates `DATAMIND_ALLOW_AI_ANALYSIS` at runtime and
+persists the choice in `datamind_runtime_settings.json`. The historical
+setting name is retained for compatibility; it controls local analysis only
+and does not enable external AI access to database rows.
 
 Write requests pass through the write plan, SQL/type validation, permission
 checks, explicit human approval, approval-to-operation binding, transaction
@@ -196,8 +214,73 @@ Additional environment settings:
   `true`).
 - `DATAMIND_CONFIRM_READS`: requires explicit human-in-the-loop confirmation
   before executing generated read-only `SELECT` queries (default `true`).
+- `DATAMIND_CHECKPOINT_BACKEND`: `auto` (PostgreSQL then SQLite fallback),
+  `postgres`, `sqlite`, or `memory` (tests only).
+- `LANGGRAPH_CHECKPOINT_DATABASE_URL`: optional separate PostgreSQL URL for
+  durable workflow checkpoints; defaults to `DATABASE_URL`.
+- `DATAMIND_CHECKPOINT_SQLITE_PATH`: optional local SQLite checkpoint path.
+- `DATAMIND_CHECKPOINT_SCHEMA`: isolated PostgreSQL schema for LangGraph
+  checkpoints (default `datamind_internal`); it is excluded from chat schema discovery.
+- `DATAMIND_ALLOW_MEMORY_CHECKPOINT_FALLBACK`: defaults to `false`; DataMind
+  refuses a silent in-memory downgrade if both durable checkpoint backends fail.
+  Enable only temporarily for local development/testing.
+- `LANGGRAPH_STRICT_MSGPACK`: keep checkpoint deserialization restricted to
+  known-safe types (default `true`).
 
 
-## Steps 13–29 consolidation
 
-See [FINAL_ACCEPTANCE_STATUS.md](FINAL_ACCEPTANCE_STATUS.md) for the exact implementation scope, test results, and outstanding live-environment acceptance work.
+### Checkpoint persistence troubleshooting
+
+`PostgreSQL checkpoint setup unavailable (...); trying SQLite fallback` is a warning, not a failure by itself. If the SQLite success message follows, LangGraph checkpoints are durable in `database/datamind_checkpoints.sqlite3`; the main analytics database remains PostgreSQL. To bypass the PostgreSQL checkpoint attempt on a machine where PostgreSQL checkpoint privileges are unavailable, set `DATAMIND_CHECKPOINT_BACKEND=sqlite`. Install dependencies with `python -m pip install -r requirements.txt` so `langgraph-checkpoint-sqlite` is available.
+
+The application no longer silently falls back to in-memory checkpointing when both durable stores fail. This prevents pending approvals and interrupted workflows from appearing durable when they would be lost on restart. `DATAMIND_CHECKPOINT_BACKEND=memory` or `DATAMIND_ALLOW_MEMORY_CHECKPOINT_FALLBACK=true` is an explicit development-only choice.
+
+
+## Financial accuracy, data relationships and analytics
+
+- Financial fields are discovered dynamically from schema semantics plus local,
+  bounded value profiles. There is no preferred `sales_data` table and no
+  physical-column allowlist. Multiple plausible source tables are presented for
+  confirmation so preview/joined tables are not double-counted with normalized
+  line-item tables.
+- Discount handling compares observed extended values to unit price × quantity
+  and observed discount values. It avoids deducting a discount twice, applies a
+  validated adjustment when the stored amount is gross, and requests confirmation
+  when the stored meaning cannot be established.
+- Observed transaction/approval status values are used when available. For
+  example, completed order rows and approved expense rows are kept separate.
+  A date range can use an unambiguous date column on a validated related table.
+- Money summaries include total, average, minimum, maximum and source-row counts
+  for each discovered measure. Period reporting includes revenue growth, and
+  rankings support top/bottom revenue, cost, expense, gross-profit and net-profit
+  performers when a valid relationship path exists.
+- Before a financial answer is shown, the application can stream the relevant
+  source values locally and recompute aggregates with `Decimal` in Python. This
+  second check is bounded by `DATAMIND_FINANCIAL_VERIFY_MAX_ROWS`; if it cannot
+  complete, the answer reports the limitation instead of claiming verification.
+- PostgreSQL schema metadata is read in four batched catalog queries. When
+  spreadsheet-imported tables have no declared foreign keys, DataMind may infer
+  conventional `<parent>_id` relationships only after checking parent-key
+  uniqueness and that no non-null child values are orphaned. Inferred links are
+  kept separate from database-declared constraints.
+
+## Saved analyses and result paging
+
+- The chat provides **Save analysis** and a saved-analysis list. Records are
+  owner-scoped and stored in the existing local conversation-memory database.
+- Large result sets can request later pages from `/results/{query_id}/page`.
+  Pagination is enabled only when the SQL has a stable `ORDER BY` using selected
+  output columns; otherwise the UI explains why it cannot safely page.
+- Plotly charts select a measure and dimension from result semantics, aggregate
+  repeated categories appropriately, keep separate currency series separate,
+  and format currency/percentage axis and hover values consistently.
+
+## Response latency tuning
+
+- The assistant response is rendered without waiting for the recent-chat sidebar refresh.
+- Non-financial read questions skip financial value profiling.
+- Financial value profiles are cached for 300 seconds by default and scoped to financial source tables plus related status/date tables.
+- The separate complex-query planning LLM call is off by default; turn it on with `DATAMIND_ENABLE_LLM_QUERY_PLANNING=true` if you prefer more elaborate planning over lower latency.
+- Fast lexical/synonym-based schema retrieval is the default. Enable the sentence-transformer fallback with `DATAMIND_SCHEMA_EMBEDDING_FALLBACK=true` only when your schema uses terminology that the fast matcher cannot resolve.
+- Workflow-stage and LLM-provider durations are written to the server log without including prompts, database records or answers.
+

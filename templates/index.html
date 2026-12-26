@@ -35,6 +35,9 @@
         <button id="reports-button" class="sidebar-button" type="button" aria-label="Reports" title="Download Excel or PDF report">
           <span class="sidebar-icon" aria-hidden="true"><svg class="lucide" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16v5" /> <path d="M16 14.639V21" /> <path d="M20 10.656V21" /> <path d="m22 3-8.646 8.646a.5.5 0 0 1-.708 0L9.354 8.354a.5.5 0 0 0-.707 0L2 15" /> <path d="M4 18.463V21" /> <path d="M8 14.656V21" /></svg></span><span class="sidebar-label">Reports</span>
         </button>
+        <button id="saved-analyses-button" class="sidebar-button" type="button" aria-label="Saved Analyses" title="Open saved analyses">
+          <span class="sidebar-icon" aria-hidden="true"><svg class="lucide" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h12l4 4v14H3V3h2Z"/><path d="M7 3v6h10V3M7 21v-8h10v8"/></svg></span><span class="sidebar-label">Saved Analyses</span>
+        </button>
         <a id="users-link" class="sidebar-button" href="/admin" aria-label="Users" title="Manage users" hidden>
           <span class="sidebar-icon" aria-hidden="true"><svg class="lucide" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 21a8 8 0 0 0-16 0" /> <circle cx="10" cy="8" r="5" /> <path d="M22 20c0-3.37-2-6.5-4-8a5 5 0 0 0-.45-8.3" /></svg></span><span class="sidebar-label">Users</span>
         </a>
@@ -99,8 +102,8 @@
         <div class="settings-divider" role="separator"></div>
         <div class="settings-row">
           <div>
-            <h3 id="ai-analysis-title">AI Analysis</h3>
-            <p>When ON, selected database rows may be sent to your configured AI model for analysis. When OFF, this feature is disabled.</p>
+            <h3 id="ai-analysis-title">Private Data Analysis</h3>
+            <p>When ON, DataMind calculates local table summaries. Database rows and query results are never sent to Gemini or Groq. When OFF, this extra table-analysis workflow is disabled.</p>
           </div>
           <label class="switch-control" for="ai-analysis-toggle">
             <input id="ai-analysis-toggle" type="checkbox" role="switch" aria-labelledby="ai-analysis-title">
@@ -202,6 +205,21 @@
       </div>
     </dialog>
 
+    <dialog id="saved-analyses-dialog" class="tables-dialog import-dialog" aria-labelledby="saved-analyses-title">
+      <div class="dialog-header">
+        <div>
+          <h2 id="saved-analyses-title">Saved analyses</h2>
+          <p>Saved locally in DataMind and scoped to your chat access.</p>
+        </div>
+        <button id="close-saved-analyses-dialog" class="close-dialog" type="button" aria-label="Close saved analyses">×</button>
+      </div>
+      <div class="import-content">
+        <p id="saved-analyses-status" class="import-status" role="status" aria-live="polite"></p>
+        <div id="saved-analyses-list" class="saved-analyses-list"></div>
+        <section id="saved-analysis-detail" class="report-summary" aria-label="Saved analysis details" hidden></section>
+      </div>
+    </dialog>
+
     <section class="main-panel">
       <section id="conversation" class="conversation" aria-label="Conversation">
         <div id="welcome" class="welcome home">
@@ -244,7 +262,7 @@
     </section>
   </main>
   <script src="/static/agent.js?v=welcome-minimal-1" defer></script>
-  <script src="/static/app.js?v=mascot-warning-4" defer></script>
+  <script src="/static/app.js?v=follow-up-1" defer></script>
   <script src="/static/reports.js?v=ui-3" defer></script>
   <script src="/static/admin-link.js?v=ui-3" defer></script>
 </body>

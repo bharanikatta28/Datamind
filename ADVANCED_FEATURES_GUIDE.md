@@ -39,3 +39,19 @@ The new routes are registered under `/advanced`. They use the existing PostgreSQ
 - Schema change tracking starts after the first successful `POST /advanced/schema/snapshot`. The snapshot is local to this application instance.
 - Forecasting was already present in the project and was not duplicated.
 - Existing Plotly visualization, reports, imports/exports, data-quality checks and chat memory were retained.
+
+
+## Related improvements in the main application
+
+- Saved analytical results are available through `POST /analyses/saved`,
+  `GET /analyses/saved`, `GET /analyses/saved/{analysis_id}` and
+  `DELETE /analyses/saved/{analysis_id}`. Access is owner-scoped.
+- Large result sets use `GET /results/{query_id}/page?page=N`. Only stable
+  ordered SELECT statements are paged.
+- Financial discovery uses locally profiled values, discount treatment checks,
+  transaction/approval status filters, and a bounded independent Python
+  verification pass.
+- Spreadsheet-imported relationships can be inferred only when naming is
+  conventional, the parent key is unique, and there are no child orphans.
+- Plotly chart outputs format currency and percentage values consistently in
+  axes and hover labels.

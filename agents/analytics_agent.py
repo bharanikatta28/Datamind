@@ -16,6 +16,10 @@ class AnalyticsAgent:
         "ean",
     }
 
+    NON_ADDITIVE_MEASURE_NAMES = {
+        "margin", "rate", "pct", "percent", "percentage", "ratio",
+    }
+
     ADDITIVE_MEASURE_NAMES = {
         "amount",
         "cost",
@@ -55,44 +59,31 @@ class AnalyticsAgent:
     }
 
     @staticmethod
-    def _with_line_cost(df):
-        """Unit prices are never totals: multiply by quantity, then drop them."""
-        lower = {str(c).casefold(): c for c in df.columns}
-        unit = next((lower[n] for n in ("unit_cost", "cost_price", "purchase_price") if n in lower), None)
-        if unit is None:
-            return df
-        quantity = next((lower[n] for n in ("quantity", "qty", "units", "units_sold") if n in lower), None)
-        if quantity is not None and "total_cost" not in lower:
-            df = df.assign(total_cost=pd.to_numeric(df[unit], errors="coerce")
-                           * pd.to_numeric(df[quantity], errors="coerce"))
-            return df.drop(columns=[unit, quantity])
-        return df.drop(columns=[unit])
+    def _with_derived_cogs(df):
+        """Derive extended COGS from a per-unit cost only when quantity exists."""
+        columns = list(df.columns)
+        token_map = {
+            column: set(re.findall(r"[a-z0-9]+", str(column).casefold()))
+            for column in columns
+        }
+        cost_units = [column for column, tokens in token_map.items()
+                      if "cost" in tokens and ("unit" in tokens or {"per", "unit"}.issubset(tokens))]
+        quantities = [column for column, tokens in token_map.items()
+                      if tokens & {"quantity", "qty", "units"}]
+        existing_cogs = [column for column, tokens in token_map.items()
+                         if tokens & {"cogs", "cost"} and not ("unit" in tokens or "per" in tokens)]
+        if len(cost_units) == 1 and len(quantities) == 1 and not existing_cogs:
+            result = df.copy()
+            result["derived_cost_of_goods"] = (
+                pd.to_numeric(result[cost_units[0]], errors="coerce")
+                * pd.to_numeric(result[quantities[0]], errors="coerce")
+            )
+            return result.drop(columns=[cost_units[0], quantities[0]])
+        return df
 
     @staticmethod
-    def _metric_column(df, aliases, allow_single_numeric=True):
-        matching = {
-            str(column).strip().lower(): column
-            for column in df.columns
-        }
-        for alias in aliases:
-            if alias in matching:
-                column = matching[alias]
-                values = pd.to_numeric(
-                    df[column],
-                    errors="coerce"
-                )
-                if values.notna().any():
-                    return column
-
-        numeric_columns = [
-            column
-            for column in df.columns
-            if pd.to_numeric(df[column], errors="coerce").notna().any()
-        ]
-        if allow_single_numeric and len(numeric_columns) == 1:
-            return numeric_columns[0]
-
-        return None
+    def _metric_column(df, role, allow_single_numeric=True):
+        return AnalyticsAgent._financial_column(df, role, allow_single_numeric)
 
     @classmethod
     def _select_automatic_measures(cls, df, metric):
@@ -112,6 +103,7 @@ class AnalyticsAgent:
             tokens = set(normalized.split("_"))
             if (
                 normalized in cls.IDENTIFIER_NAMES
+                or bool(tokens & {"year", "month", "day"})
                 or any(
                     normalized.endswith(f"_{name}")
                     for name in cls.IDENTIFIER_NAMES
@@ -183,6 +175,71 @@ class AnalyticsAgent:
                 return aggregation
         return None
 
+    @staticmethod
+    def _currency_issue(df):
+        columns = [
+            column for column in df.columns
+            if "currency" in re.findall(r"[a-z0-9]+", str(column).casefold())
+            and not pd.api.types.is_numeric_dtype(df[column])
+        ]
+        if not columns:
+            return ""
+        if len(columns) > 1:
+            return "The result contains multiple currency fields; select one validated currency mapping."
+        values = df[columns[0]].astype("string")
+        if values.isna().any() or values.str.strip().eq("").any():
+            return "The result contains rows without a currency code; a combined financial total is unavailable."
+        if values.str.strip().str.upper().nunique() != 1:
+            return "The result contains multiple currencies; group by currency instead of adding them together."
+        return ""
+
+    @staticmethod
+    def _complete_numeric(df, column):
+        if column is None or column not in df.columns or df.empty:
+            return None
+        values = pd.to_numeric(df[column], errors="coerce")
+        if values.isna().any() or len(values) != len(df):
+            return None
+        if not values.map(lambda value: pd.notna(value) and abs(float(value)) != float("inf")).all():
+            return None
+        return values.astype(float)
+
+    @classmethod
+    def _financial_column(cls, df, role, allow_single_numeric=False):
+        """Find a financial measure by semantic token evidence, not physical names."""
+        concepts = {
+            "revenue": {"revenue", "sales", "sale", "income", "turnover", "earnings", "billing"},
+            "cogs": {"cogs", "cost", "goods", "direct", "product", "inventory", "line"},
+            "operating_expenses": {"expense", "expenses", "spend", "spending", "overhead", "opex", "payroll", "rent"},
+        }
+        candidates = []
+        for position, column in enumerate(df.columns):
+            tokens = set(re.findall(r"[a-z0-9]+", str(column).casefold()))
+            if not tokens or pd.api.types.is_bool_dtype(df[column]):
+                continue
+            values = pd.to_numeric(df[column], errors="coerce")
+            if not values.notna().any():
+                continue
+            # Per-unit values cannot be treated as extended totals.
+            if role == "cogs" and ("unit" in tokens or "per" in tokens):
+                continue
+            score = len(tokens & concepts.get(role, set())) * 10
+            if role == "revenue" and tokens & {"amount", "total", "value"}:
+                score += 2
+            if role == "cogs" and tokens & {"amount", "total", "value"}:
+                score += 2
+            if role == "operating_expenses" and tokens & {"amount", "total", "value"}:
+                score += 2
+            if score:
+                candidates.append((score, position, column))
+        if not candidates:
+            numeric = [column for column in df.columns
+                       if pd.to_numeric(df[column], errors="coerce").notna().any()]
+            return numeric[0] if allow_single_numeric and len(numeric) == 1 else None
+        best_score = max(score for score, _, _ in candidates)
+        best = [column for score, _, column in candidates if score == best_score]
+        return best[0] if len(best) == 1 else None
+
     def run(self, database_result, metric, include_summary=False):
 
         df = pd.DataFrame(
@@ -215,8 +272,11 @@ class AnalyticsAgent:
                 if len(df) == 1:
                     metrics[str(column)] = float(values.iloc[0])
                 else:
-                    aggregation = requested_aggregation
-                    if aggregation is None:
+                    if tokens & self.NON_ADDITIVE_MEASURE_NAMES:
+                        aggregation = "average"
+                    elif requested_aggregation is not None:
+                        aggregation = requested_aggregation
+                    else:
                         aggregation = (
                             "total"
                             if tokens & self.ADDITIVE_MEASURE_NAMES
@@ -260,101 +320,74 @@ class AnalyticsAgent:
         message = "No summary metric was available for this request."
 
         if metric == "revenue":
-            revenue_column = self._metric_column(
-                df,
-                (
-                    "revenue",
-                    "total_revenue",
-                    "sales",
-                    "total_sales",
-                    "net_sales",
-                    "sales_total",
-                    "sales_amount",
-                    "sale_amount",
-                    "revenue_amount",
-                ),
-            )
-            if revenue_column is not None:
-                values = pd.to_numeric(df[revenue_column], errors="coerce").dropna()
-                if not values.empty:
-                    metrics["total_revenue"] = float(values.sum())
-                    message = "Revenue summary calculated."
-                else:
-                    message = "Revenue summary is unavailable because the revenue column has no numeric values."
+            currency_issue = self._currency_issue(df)
+            if currency_issue:
+                message = currency_issue
             else:
-                message = "Revenue summary is unavailable because the result has no clear revenue column."
+                revenue_column = self._metric_column(df, "revenue", allow_single_numeric=False)
+                values = self._complete_numeric(df, revenue_column)
+                if values is not None:
+                    metrics["total_revenue"] = float(values.sum())
+                    message = "Revenue summary calculated from complete values."
+                else:
+                    message = "Revenue summary is unavailable because the revenue column is missing, ambiguous or contains NULL/non-numeric values."
 
         elif metric == "profit_loss":
-            df = self._with_line_cost(df)
-            revenue_column = self._metric_column(
-                df,
-                (
-                    "revenue",
-                    "total_revenue",
-                    "sales",
-                    "total_sales",
-                    "net_sales",
-                    "sales_total",
-                    "sales_amount",
-                    "sale_amount",
-                    "revenue_amount",
-                ),
-                allow_single_numeric=False
-            )
-            expense_column = self._metric_column(
-                df,
-                (
-                    "expenses",
-                    "total_expenses",
-                    "expense",
-                    "cost",
-                    "costs",
-                    "total_cost",
-                    "cost_amount",
-                ),
-                allow_single_numeric=False
-            )
-
-            if revenue_column is not None and expense_column is not None:
-                revenue_values = pd.to_numeric(df[revenue_column], errors="coerce").dropna()
-                expense_values = pd.to_numeric(df[expense_column], errors="coerce").dropna()
-                revenue = float(revenue_values.sum()) if not revenue_values.empty else 0.0
-                expenses = float(expense_values.sum()) if not expense_values.empty else 0.0
-                profit = revenue - expenses
-                margin = (profit / revenue) * 100 if revenue else 0
-                metrics = {
-                    "revenue": revenue,
-                    "expenses": expenses,
-                    "profit": profit,
-                    "profit_margin": margin
-                }
-                message = "Profit and loss summary calculated."
+            df = self._with_derived_cogs(df)
+            currency_issue = self._currency_issue(df)
+            if currency_issue:
+                message = currency_issue
             else:
-                message = "Profit and loss summary needs identifiable revenue and expense columns."
+                revenue_column = self._financial_column(df, "revenue")
+                cogs_column = self._financial_column(df, "cogs")
+                opex_column = self._financial_column(df, "operating_expenses")
+                revenue_values = self._complete_numeric(df, revenue_column)
+                cogs_values = self._complete_numeric(df, cogs_column)
+                opex_values = self._complete_numeric(df, opex_column) if opex_column else None
+
+                if revenue_values is None:
+                    message = "Profit analysis is unavailable because complete revenue values were not identified."
+                else:
+                    total_revenue = float(revenue_values.sum())
+                    metrics["total_revenue"] = total_revenue
+                    if cogs_values is None:
+                        message = "Total revenue is available. Gross and net profit were not calculated because a complete, validated COGS measure is missing."
+                    else:
+                        total_cogs = float(cogs_values.sum())
+                        gross_profit = float((revenue_values - cogs_values).sum())
+                        metrics.update({
+                            "total_cogs": total_cogs,
+                            "gross_profit": gross_profit,
+                        })
+                        if total_revenue != 0:
+                            metrics["gross_margin_pct"] = round(gross_profit / total_revenue * 100, 2)
+                        message = "Gross profit calculated from complete revenue and COGS values."
+                        if opex_column:
+                            if opex_values is None:
+                                message += " Net profit was not calculated because operating expenses contain missing or non-numeric values."
+                            else:
+                                total_opex = float(opex_values.sum())
+                                net_profit = float((revenue_values - cogs_values - opex_values).sum())
+                                metrics["total_operating_expenses"] = total_opex
+                                metrics["net_profit"] = net_profit
+                                if total_revenue != 0:
+                                    metrics["net_margin_pct"] = round(net_profit / total_revenue * 100, 2)
+                                message = "Gross and net profit calculated from complete revenue, COGS and operating-expense values."
+                        else:
+                            message += " Net profit is unavailable because operating expenses were not identified; COGS is not treated as operating expenses."
 
         elif metric == "expenses":
-            df = self._with_line_cost(df)
-            expense_column = self._metric_column(
-                df,
-                (
-                    "expenses",
-                    "total_expenses",
-                    "expense",
-                    "cost",
-                    "costs",
-                    "total_cost",
-                    "cost_amount",
-                ),
-            )
-            if expense_column is not None:
-                values = pd.to_numeric(df[expense_column], errors="coerce").dropna()
-                if not values.empty:
-                    metrics["total_expenses"] = float(values.sum())
-                    message = "Expense summary calculated."
-                else:
-                    message = "Expense summary is unavailable because the expense column has no numeric values."
+            currency_issue = self._currency_issue(df)
+            if currency_issue:
+                message = currency_issue
             else:
-                message = "Expense summary is unavailable because the result has no clear expense column."
+                expense_column = self._financial_column(df, "operating_expenses")
+                values = self._complete_numeric(df, expense_column)
+                if values is not None:
+                    metrics["total_expenses"] = float(values.sum())
+                    message = "Expense summary calculated from complete values."
+                else:
+                    message = "Expense summary is unavailable because no complete expense measure was identified."
 
         return {
             "message": message,

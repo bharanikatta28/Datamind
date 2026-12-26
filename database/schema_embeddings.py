@@ -1,7 +1,6 @@
 import os
 from threading import RLock
 
-import numpy as np
 
 
 _DEFAULT_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
@@ -12,6 +11,66 @@ _MODEL_LOCK = RLock()
 _INDEX_SCHEMA_KEY = None
 _INDEX = None
 _INDEX_LOCK = RLock()
+
+# Fast local vocabulary expansion for common business-language synonyms.
+# This avoids loading a sentence-transformer model for ordinary table lookup.
+_SCHEMA_SYNONYMS = {
+    "feedback": {"review", "reviews", "rating", "ratings", "comment", "comments", "survey"},
+    "customer": {"client", "buyer", "consumer", "account"},
+    "employee": {"staff", "worker", "personnel", "team"},
+    "revenue": {"sales", "sale", "income", "turnover", "billing"},
+    "product": {"item", "sku", "inventory", "stock"},
+    "expense": {"spend", "spending", "cost", "overhead", "opex"},
+    "order": {"purchase", "transaction", "invoice"},
+    "location": {"city", "region", "address", "area"},
+}
+_SCHEMA_STOP_WORDS = {
+    "a", "an", "and", "are", "can", "could", "do", "does", "for", "from",
+    "how", "i", "in", "is", "it", "me", "my", "of", "on", "our", "please",
+    "show", "the", "their", "them", "this", "to", "we", "what", "which", "with",
+    "you", "your", "should", "would", "increase", "decrease", "find", "list", "get",
+}
+
+
+def _schema_tokens(value):
+    tokens = set(__import__("re").findall(r"[a-z0-9]+", str(value).casefold()))
+    singular = set()
+    for token in tokens:
+        if token.endswith("ies") and len(token) > 4:
+            singular.add(token[:-3] + "y")
+        elif token.endswith("s") and not token.endswith("ss") and len(token) > 3:
+            singular.add(token[:-1])
+    return tokens | singular
+
+
+def _lexical_schema_search(schema, query, limit):
+    query_tokens = _schema_tokens(query) - _SCHEMA_STOP_WORDS
+    if not query_tokens:
+        return []
+    expanded = set(query_tokens)
+    for token in tuple(query_tokens):
+        expanded.update(_SCHEMA_SYNONYMS.get(token, ()))
+        for source, synonyms in _SCHEMA_SYNONYMS.items():
+            if token in synonyms:
+                expanded.add(source)
+    scored = []
+    for table, details in schema.items():
+        table_tokens = _schema_tokens(table.rsplit(".", 1)[-1].replace("_", " "))
+        column_tokens = set()
+        relation_tokens = set()
+        for column in details.get("columns", []):
+            column_tokens.update(_schema_tokens(column.get("name", "").replace("_", " ")))
+        for relation in [*details.get("foreign_keys", []), *details.get("inferred_foreign_keys", [])]:
+            relation_tokens.update(_schema_tokens(relation.get("references", "").replace(".", " ")))
+            for name in relation.get("columns", []):
+                relation_tokens.update(_schema_tokens(name.replace("_", " ")))
+        score = (5 * len(expanded & table_tokens)
+                 + 2 * len(expanded & column_tokens)
+                 + len(expanded & relation_tokens))
+        if score:
+            scored.append((score, table))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return scored[:limit]
 
 
 def invalidate_schema_index():
@@ -72,7 +131,7 @@ def _table_document(table_name, details):
             )
         )
     parts.extend(details.get("primary_keys", []))
-    for foreign_key in details.get("foreign_keys", []):
+    for foreign_key in [*details.get("foreign_keys", []), *details.get("inferred_foreign_keys", [])]:
         parts.append(str(foreign_key.get("references", "")).replace(".", " "))
         parts.extend(foreign_key.get("columns", []))
         parts.extend(foreign_key.get("referred_columns", []))
@@ -98,6 +157,9 @@ class SchemaEmbeddingIndex:
     def search(self, query, limit=8):
         if not query.strip():
             return []
+
+        # NumPy is only needed when the optional semantic embedding fallback is used.
+        import numpy as np
 
         query_vector = np.asarray(
             self.embedding_model.encode(
@@ -136,27 +198,32 @@ def find_relevant_schema(schema, query, limit=8):
     if not schema or limit <= 0:
         return {}
 
-    global _INDEX, _INDEX_SCHEMA_KEY
-    model_name = _configured_model_name()
-    schema_key = (
-        model_name,
-        tuple(
-            (table, repr(schema[table]))
-            for table in sorted(schema)
-        ),
-    )
-    with _INDEX_LOCK:
-        if _INDEX is None or schema_key != _INDEX_SCHEMA_KEY:
-            _INDEX = SchemaEmbeddingIndex(schema)
-            _INDEX_SCHEMA_KEY = schema_key
-        ranked = _INDEX.search(query, limit=limit)
+    # Cheap vocabulary matching handles exact and common business-language
+    # queries without importing/downloading a transformer model on the request
+    # path. Semantic embeddings remain available as an explicit fallback.
+    ranked = _lexical_schema_search(schema, query, limit)
+    use_embedding_fallback = os.getenv(
+        "DATAMIND_SCHEMA_EMBEDDING_FALLBACK", "false"
+    ).strip().casefold() in {"1", "true", "yes", "on"}
+    if not ranked and use_embedding_fallback:
+        global _INDEX, _INDEX_SCHEMA_KEY
+        model_name = _configured_model_name()
+        schema_key = (
+            model_name,
+            tuple((table, repr(schema[table])) for table in sorted(schema)),
+        )
+        with _INDEX_LOCK:
+            if _INDEX is None or schema_key != _INDEX_SCHEMA_KEY:
+                _INDEX = SchemaEmbeddingIndex(schema)
+                _INDEX_SCHEMA_KEY = schema_key
+            ranked = _INDEX.search(query, limit=limit)
     if not ranked:
         return {}
 
     selected = [table for _, table in ranked]
     selected_set = set(selected)
     for table in selected:
-        for foreign_key in schema[table].get("foreign_keys", []):
+        for foreign_key in [*schema[table].get("foreign_keys", []), *schema[table].get("inferred_foreign_keys", [])]:
             reference = foreign_key.get("references")
             if (
                 reference in schema

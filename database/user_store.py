@@ -29,11 +29,18 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, stored: str) -> bool:
     try:
         kind, n, r, p, salt, digest = stored.split("$")
-        if kind != "scrypt":
+        # Accept only the work factor and encoded lengths this application
+        # creates. Never let a corrupted/hostile DB row request excessive
+        # scrypt memory or CPU during login.
+        if kind != "scrypt" or (int(n), int(r), int(p)) != (_N, _R, _P):
             return False
-        actual = _scrypt(password, bytes.fromhex(salt), int(n), int(r), int(p))
-        return hmac.compare_digest(actual, bytes.fromhex(digest))
-    except ValueError:
+        salt_bytes = bytes.fromhex(salt)
+        digest_bytes = bytes.fromhex(digest)
+        if len(salt_bytes) != 16 or len(digest_bytes) != 32:
+            return False
+        actual = _scrypt(password, salt_bytes, _N, _R, _P)
+        return hmac.compare_digest(actual, digest_bytes)
+    except (ValueError, TypeError, OverflowError):
         return False
 
 

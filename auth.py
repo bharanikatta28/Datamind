@@ -6,6 +6,7 @@ A name in both places is checked against the database only.
 With no users configured, only direct requests from this computer are allowed.
 """
 import base64
+import binascii
 import hashlib
 import hmac
 import logging
@@ -33,10 +34,17 @@ def required_role(method: str, path: str) -> str:
         return "admin"
     if path.startswith("/import/"):
         return "manager"
+    # Advanced endpoints expose query workload details, schema snapshots, or
+    # broad analytics. Do not leave them at the default viewer privilege.
+    if path in ("/advanced/performance", "/advanced/schema/snapshot", "/advanced/schema/changes"):
+        return "admin"
+    if path.startswith("/advanced/"):
+        return "analyst"
     if path == "/insights/employees":
         return "manager"
-    if path in ("/insights/report.xlsx", "/insights/report.pdf", "/insights/summary",
-                "/insights/export.csv", "/insights/export.xlsx"):
+    # Analytics reports, breakdowns and exports may expose business-sensitive
+    # figures; require an analyst role across the entire insights API.
+    if path.startswith("/insights/"):
         return "analyst"
     return "viewer"
 
@@ -45,7 +53,12 @@ def env_users() -> dict:
     users = {}
     for entry in os.getenv("DATAMIND_USERS", "").split(","):
         parts = entry.strip().split(":")
-        if len(parts) == 3 and parts[2] in RANK:
+        if (
+            len(parts) == 3
+            and user_store.USERNAME.fullmatch(parts[0])
+            and user_store.MIN_PASSWORD <= len(parts[1]) <= user_store.MAX_PASSWORD
+            and parts[2] in RANK
+        ):
             users[parts[0]] = (parts[1], parts[2])
     return users
 
@@ -69,12 +82,20 @@ def _password_matches(password: str, stored: str) -> bool:
 
 
 def _credentials(header: str):
+    """Parse a bounded, strictly encoded HTTP Basic credential header."""
+    if not isinstance(header, str) or len(header) > 8192:
+        return None, None
     try:
         scheme, encoded = header.split(" ", 1)
-        name, password = base64.b64decode(encoded).decode().split(":", 1)
-    except ValueError:
+        if scheme.casefold() != "basic" or not encoded or len(encoded) > 8000:
+            return None, None
+        decoded = base64.b64decode(encoded, validate=True).decode("utf-8", errors="strict")
+        name, password = decoded.split(":", 1)
+        if not name or len(name) > 64 or not password or len(password) > 128:
+            return None, None
+    except (ValueError, UnicodeDecodeError, binascii.Error):
         return None, None
-    return (name, password) if scheme.lower() == "basic" else (None, None)
+    return name, password
 
 
 def _authenticate(header: str):
@@ -135,6 +156,22 @@ def _prune(now=None):
             _locked.pop(key, None)
 
 
+
+def _is_loopback_host_header(value: str) -> bool:
+    """Accept only literal loopback hostnames in local-only mode.
+
+    Checking the socket peer alone is insufficient: DNS rebinding can make an
+    attacker-controlled hostname resolve to 127.0.0.1 while retaining that
+    hostname in the HTTP Host and Origin headers.
+    """
+    if not isinstance(value, str) or not value or len(value) > 255:
+        return False
+    try:
+        hostname = urlsplit("//" + value).hostname
+    except ValueError:
+        return False
+    return (hostname or "").casefold().rstrip(".") in {"localhost", "127.0.0.1", "::1"}
+
 def _client_wait(client):
     return _locked.get(client, 0) - time.time()
 
@@ -158,7 +195,8 @@ def _name_blocked(name):
 
 def _rate_limited(user, path):
     """Seconds to wait if this user sends expensive requests too quickly, else 0."""
-    if path not in ("/ask", "/chat", "/approve", "/chat/confirm") and not path.startswith("/import/"):
+    if path not in ("/ask", "/chat", "/ask/jobs", "/approve", "/chat/confirm") \
+            and not path.startswith(("/import/", "/advanced/", "/insights/")):
         return 0
     now, limit = time.time(), _setting("DATAMIND_RATE_LIMIT_PER_MINUTE", 60)
     recent = [t for t in _requests.get(user, []) if t > now - 60]
@@ -209,11 +247,19 @@ async def _sign_in(request):
     if wait > 0:
         return _locked_response(int(wait) + 1)
     try:
+        content_length = request.headers.get("content-length")
+        if content_length and int(content_length) > 4096:
+            return JSONResponse({"detail": "Login request is too large."}, status_code=413)
         data = await request.json()
-        pair = f"{data['username']}:{data['password']}"
-        name = str(data["username"])
+        raw_name, password = data.get("username"), data.get("password")
+        if not isinstance(raw_name, str) or not isinstance(password, str):
+            raise ValueError("Invalid credentials")
+        name = raw_name.strip()
+        if not name or len(name) > 64 or not password or len(password) > 128:
+            raise ValueError("Invalid credentials")
+        pair = f"{name}:{password}"
     except Exception:
-        return JSONResponse({"detail": "Enter a username and password."}, status_code=400)
+        return JSONResponse({"detail": "Enter a valid username and password."}, status_code=400)
     if _name_blocked(name):
         return _locked_response(600)
     header = "Basic " + base64.b64encode(pair.encode()).decode()
@@ -243,10 +289,13 @@ async def _sign_in(request):
 
 async def require_login(request, call_next):
     path = request.url.path
-    if path in ("/health", "/static/theme.css", "/static/theme.js"):
+    if path in ("/health", "/static/theme.css", "/static/theme.js", "/static/login.js"):
         return await call_next(request)
     origin = request.headers.get("origin")
-    if origin and urlsplit(origin).netloc != request.headers.get("host"):
+    if origin and urlsplit(origin).netloc.casefold() != request.headers.get("host", "").casefold():
+        return JSONResponse({"detail": "Cross-site request blocked."}, status_code=403)
+    unsafe_request = request.method.upper() not in {"GET", "HEAD", "OPTIONS"} or path == "/logout"
+    if unsafe_request and request.headers.get("sec-fetch-site", "").casefold() == "cross-site":
         return JSONResponse({"detail": "Cross-site request blocked."}, status_code=403)
     if path == "/login":
         if request.method == "POST":
@@ -273,8 +322,13 @@ async def require_login(request, call_next):
     if role is None and request.cookies.get("dm_session"):
         name, role = await run_in_threadpool(_session, request.cookies["dm_session"])
     if not required:
-        local = request.client and request.client.host in ("127.0.0.1", "::1")
-        if local and "x-forwarded-for" not in request.headers:
+        local_peer = request.client and request.client.host in ("127.0.0.1", "::1")
+        local_host = _is_loopback_host_header(request.headers.get("host", ""))
+        no_forwarded_identity = not any(
+            header in request.headers
+            for header in ("x-forwarded-for", "x-real-ip", "forwarded")
+        )
+        if local_peer and local_host and no_forwarded_identity:
             return await call_next(request)
         return JSONResponse({"detail": "Set DATAMIND_USERS to allow remote access."}, status_code=403)
     if role is None:

@@ -101,3 +101,8 @@ html:root #chat-form.composer:focus-within{outline:0;}
   .settings-actions { padding-right: 16px; padding-left: 16px; }
   #settings-status { margin-right: 16px; margin-left: 16px; }
 }
+:root[data-theme="dark"] .saved-analysis-item {
+  border-color: var(--border);
+  color: var(--text);
+  background: var(--surface-2);
+}

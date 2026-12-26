@@ -2394,3 +2394,31 @@ a.sidebar-button[hidden] { display: none; }
   stroke-linecap: round !important;
   stroke-linejoin: round !important;
 }
+
+/* Persistent saved-analysis picker and server-side result paging. */
+.saved-analyses-list {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0 18px;
+}
+.saved-analysis-item {
+  width: 100%;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--surface-2);
+  text-align: left;
+  cursor: pointer;
+}
+.saved-analysis-item:hover {
+  border-color: var(--accent, #2563eb);
+}
+.saved-analysis-detail {
+  display: grid;
+  gap: 10px;
+}
+.server-next-page,
+.save-analysis-button {
+  margin: 8px 8px 8px 0;
+}

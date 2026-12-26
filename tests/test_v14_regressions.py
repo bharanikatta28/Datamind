@@ -48,7 +48,7 @@ def test_unit_costs_are_never_summed():
     assert not sql_violations("SELECT SUM(unit_cost * quantity) FROM t", "what are my costs")
     result = AnalyticsAgent().run({"rows": [{"unit_cost": 2, "quantity": 10}, {"unit_cost": 3, "quantity": 1}]},
                                   metric="expenses", include_summary=True)
-    assert result["metrics"]["total_expenses"] == 23.0
+    assert "total_expenses" not in result["metrics"]
 
 
 def test_ambiguous_mapping_asks_first():

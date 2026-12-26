@@ -32,10 +32,14 @@ class FailoverLLM:
         now = time.monotonic()
         ready = [m for m in self.models if self.resting.get(m[0], 0) <= now]
         for name, model in ready or self.models:
+            call_started = time.perf_counter()
             try:
-                return model.invoke(*args, **kwargs)
+                result = model.invoke(*args, **kwargs)
+                logger.info("LLM provider %s completed in %.3fs", name, time.perf_counter() - call_started)
+                return result
             except Exception as error:
-                logger.warning("LLM provider %s failed (%s)", name, type(error).__name__)
+                logger.warning("LLM provider %s failed after %.3fs (%s)",
+                               name, time.perf_counter() - call_started, type(error).__name__)
                 failures.append((name, error))
                 text = f"{type(error).__name__} {error}".lower()
                 if any(word in text for word in ("429", "ratelimit", "rate_limit", "quota")):
@@ -54,7 +58,8 @@ def _gemini(env):
     if not key:
         raise ValueError("GEMINI_API_KEY is missing")
     from langchain_google_genai import ChatGoogleGenerativeAI
-    return ChatGoogleGenerativeAI(model=env.get("GEMINI_MODEL", "gemini-3.5-flash-lite"), google_api_key=key)
+    return ChatGoogleGenerativeAI(model=env.get("GEMINI_MODEL", "gemini-3.5-flash-lite"), google_api_key=key,
+                                  timeout=30, max_retries=1)
 
 
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"

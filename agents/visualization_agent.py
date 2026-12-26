@@ -36,6 +36,10 @@ class VisualizationAgent:
         output_path=None,
         z=None,
         color=None,
+        title=None,
+        x_title=None,
+        y_title=None,
+        value_format=None,
     ):
 
         if not isinstance(data, pd.DataFrame):
@@ -56,13 +60,15 @@ class VisualizationAgent:
         elif y not in data.columns:
             raise ValueError("Invalid y column")
 
+        color_field = color if isinstance(color, str) and color in data.columns else None
         if chart_type == "bar":
 
             fig = px.bar(
                 data,
                 x=x,
                 y=y,
-                title=f"{y} by {x}"
+                color=color_field,
+                title=title or f"{y} by {x}"
             )
 
         elif chart_type == "line":
@@ -71,7 +77,8 @@ class VisualizationAgent:
                 data,
                 x=x,
                 y=y,
-                title=f"{y} trend"
+                color=color_field,
+                title=title or f"{y} trend"
             )
 
         elif chart_type == "pie":
@@ -80,23 +87,23 @@ class VisualizationAgent:
                 data,
                 names=x,
                 values=y,
-                title=f"{y} distribution"
+                title=title or f"{y} distribution"
             )
 
         elif chart_type == "donut":
-            fig = px.pie(data, names=x, values=y, hole=0.5, title=f"{y} distribution")
+            fig = px.pie(data, names=x, values=y, hole=0.5, title=title or f"{y} distribution")
 
         elif chart_type == "area":
-            fig = px.area(data, x=x, y=y, title=f"{y} trend")
+            fig = px.area(data, x=x, y=y, color=color_field, title=title or f"{y} trend")
 
         elif chart_type == "scatter":
-            fig = px.scatter(data, x=x, y=y, title=f"{y} against {x}")
+            fig = px.scatter(data, x=x, y=y, color=color_field, title=title or f"{y} against {x}")
 
         elif chart_type == "histogram":
-            fig = px.histogram(data, x=y, title=f"Spread of {y}")
+            fig = px.histogram(data, x=y, title=title or f"Spread of {y}")
 
         elif chart_type == "hbar":
-            fig = px.bar(data, x=y, y=x, orientation="h", title=f"{y} by {x}")
+            fig = px.bar(data, x=y, y=x, orientation="h", color=color_field, title=title or f"{y} by {x}")
 
         else:
 
@@ -113,10 +120,41 @@ class VisualizationAgent:
             hoverlabel={"namelength": -1},
         )
         if chart_type != "heatmap":
-            fig.update_xaxes(title_text=x, automargin=True)
-        fig.update_yaxes(title_text=(z if chart_type == "heatmap" else
-                                     (", ".join(y) if isinstance(y, (list, tuple)) else y)),
+            fig.update_xaxes(title_text=x_title or str(x).replace("_", " ").title(), automargin=True)
+        fig.update_yaxes(title_text=(y_title or (z if chart_type == "heatmap" else
+                                     (", ".join(y) if isinstance(y, (list, tuple)) else str(y).replace("_", " ").title()))),
                          automargin=True)
+        value_prefix = ""
+        if value_format == "percentage":
+            fig.update_yaxes(tickformat=",.2f", ticksuffix="%")
+            value_suffix = "%"
+        elif value_format and value_format.startswith("currency:"):
+            code = value_format.split(":", 1)[1].upper()
+            prefixes = {"INR": "₹", "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "CAD": "CA$", "AUD": "A$"}
+            value_prefix = prefixes.get(code) or f"{code} "
+            value_suffix = ""
+            fig.update_yaxes(tickformat=",.2f", tickprefix=value_prefix)
+        elif value_format in {"currency", "number"}:
+            value_suffix = ""
+            fig.update_yaxes(tickformat=",.2f")
+        else:
+            value_suffix = ""
+
+        # Keep labels and hover values consistent with axis formatting. Pie and
+        # donut charts do not have a numeric y-axis, so format their hover text
+        # explicitly rather than leaving raw, unlabelled currency/percentages.
+        if chart_type in {"pie", "donut"}:
+            fig.update_traces(
+                hovertemplate=f"%{{label}}<br>{value_prefix}%{{value:,.2f}}{value_suffix}<extra></extra>"
+            )
+        elif chart_type == "bar":
+            fig.update_traces(hovertemplate=f"%{{x}}<br>{value_prefix}%{{y:,.2f}}{value_suffix}<extra></extra>")
+        elif chart_type == "hbar":
+            fig.update_traces(hovertemplate=f"%{{y}}<br>{value_prefix}%{{x:,.2f}}{value_suffix}<extra></extra>")
+        elif chart_type == "line":
+            fig.update_traces(hovertemplate=f"%{{x}}<br>{value_prefix}%{{y:,.2f}}{value_suffix}<extra></extra>")
+        elif chart_type in {"area", "scatter"}:
+            fig.update_traces(hovertemplate=f"%{{x}} / %{{y}}<br>{value_prefix}%{{y:,.2f}}{value_suffix}<extra></extra>")
 
         output_path = Path(output_path or self.output_dir / "data_chart.html")
         output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -9,6 +9,7 @@ from threading import Lock
 
 logger = logging.getLogger("datamind.audit")
 _LOCK = Lock()
+_SAFE_DETAILS = {"action", "table", "outcome", "rows", "query_id", "client", "reason_code"}
 
 
 def log_path() -> Path:
@@ -21,10 +22,30 @@ def record(event, user=None, role=None, sql=None, **details):
     if sql:
         # A fingerprint, not the text: the text can contain values the user typed.
         entry["sql_sha256"] = hashlib.sha256(sql.encode()).hexdigest()
-    entry.update({k: v for k, v in details.items() if v is not None})
+    # Do not let callers accidentally persist request bodies, SQL text, result rows,
+    # credentials, or arbitrary user-controlled metadata in the audit log.
+    entry.update({
+        k: str(v)[:200]
+        for k, v in details.items()
+        if k in _SAFE_DETAILS and v is not None
+    })
     try:
-        with _LOCK, open(log_path(), "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, default=str) + "\n")
+        path = log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        with _LOCK:
+            descriptor = os.open(str(path), flags, 0o600)
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(descriptor, 0o600)
+                with os.fdopen(descriptor, "a", encoding="utf-8", closefd=True) as handle:
+                    descriptor = -1
+                    handle.write(json.dumps(entry, default=str) + "\n")
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
     except OSError:
         logger.error("Could not write the audit log")
 

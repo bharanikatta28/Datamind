@@ -4,23 +4,24 @@ No third-party imports, so every number can be checked against a real database."
 import re
 from decimal import Decimal, ROUND_HALF_UP
 
-# Names that say "money from selling" on their own.
-EXPLICIT_REVENUE = ("sales_amount", "revenue", "total_sales", "total_revenue", "net_sales")
-# Names that only mean revenue when the table itself is about selling:
-# purchase_orders.total_amount is money going out.
-GENERIC_TOTALS = ("total_amount", "order_total", "line_total")
-_SALES_WORDS = {"sale", "sales", "order", "orders", "invoice", "invoices"}
-_OUTGOING_WORDS = {"purchase", "purchases", "expense", "expenses", "cost", "costs", "supplier",
-                   "suppliers", "vendor", "vendors", "payroll", "refund", "refunds", "return",
-                   "returns", "budget", "budgets", "quote", "quotes", "quotation", "quotations"}
+_INCOMING_CONTEXT = {"sale", "sales", "order", "orders", "invoice", "invoices", "transaction", "transactions", "billing"}
+_OUTGOING_CONTEXT = {"purchase", "purchases", "expense", "expenses", "cost", "costs", "supplier", "suppliers", "vendor", "vendors", "payroll", "refund", "refunds", "return", "returns", "budget", "budgets", "quote", "quotes", "quotation", "quotations"}
 
 
 def is_revenue_column(table: str, column: str) -> bool:
-    words = set(re.findall(r"[a-z0-9]+", table.rsplit(".", 1)[-1].lower()))
-    if words & _OUTGOING_WORDS:
+    """Semantic fallback for revenue fields; no physical-column allowlist."""
+    table_tokens = set(re.findall(r"[a-z0-9]+", table.rsplit(".", 1)[-1].casefold()))
+    column_tokens = set(re.findall(r"[a-z0-9]+", str(column).casefold()))
+    if table_tokens & _OUTGOING_CONTEXT:
         return False
-    column = column.lower()
-    return column in EXPLICIT_REVENUE or (column in GENERIC_TOTALS and bool(words & _SALES_WORDS))
+    if column_tokens & {"revenue", "sales", "sale", "income", "turnover", "earnings", "billing"}:
+        return True
+    if column_tokens & {"unit", "per"}:
+        return False
+    if "price" in column_tokens and not (column_tokens & {"line", "total", "extended", "amount", "value"}):
+        return False
+    amount_like = bool(column_tokens & {"amount", "total", "value", "price", "sum"})
+    return amount_like and bool(table_tokens & _INCOMING_CONTEXT)
 
 
 def _quote(name: str) -> str:

@@ -1,3 +1,6 @@
+import os
+import re
+
 from agents.cte_scope import is_cte_reference
 from database import dialect as db
 import sqlglot
@@ -67,6 +70,32 @@ class SQLValidationAgent:
 
     BLOCKED_FUNCTION_PREFIXES = ("pg_", "lo_", "dblink", "has_", "ts_stat", "version")
 
+    # Explicitly allow a conservative set of PostgreSQL built-ins for normal
+    # analytics. Unknown/user-defined functions are rejected by default: a
+    # SELECT can still execute a VOLATILE function, so read-only transactions
+    # alone are not a complete function-execution boundary. Trusted custom
+    # functions can be added by an administrator through
+    # DATAMIND_ALLOWED_SQL_FUNCTIONS.
+    SAFE_FUNCTION_NAMES = {
+        "abs", "avg", "array_agg", "array_to_string", "bool_and", "bool_or",
+        "btrim", "cardinality", "cast", "ceil", "ceiling", "char_length",
+        "character_length", "coalesce", "concat", "concat_ws", "count",
+        "date_part", "date_trunc", "date", "date_bin", "dense_rank",
+        "div", "extract", "first_value", "floor", "format", "generate_series",
+        "greatest", "json_agg", "json_build_object", "jsonb_agg",
+        "jsonb_build_object", "last_value", "lag", "lead", "least",
+        "length", "lower", "ltrim", "make_date", "make_interval",
+        "make_timestamp", "max", "min", "mod", "nullif", "ntile",
+        "now", "percent_rank", "percentile_cont", "percentile_disc",
+        "power", "rank", "regexp_matches", "regexp_replace",
+        "regexp_split_to_array", "replace", "round", "row_number",
+        "row_to_json", "rtrim", "sign", "split_part", "sqrt", "stddev",
+        "stddev_pop", "stddev_samp", "string_agg", "substr", "substring",
+        "sum", "to_char", "to_date", "to_json", "to_jsonb",
+        "to_timestamp", "trim", "trunc", "upper", "var_pop", "var_samp",
+        "variance",
+    }
+
     BLOCKED_EXPRESSIONS = (
         exp.Insert,
         exp.Update,
@@ -101,6 +130,12 @@ class SQLValidationAgent:
         lowered = sql.casefold()
         if "datamind_auth" in lowered or 'u&"' in lowered:
             raise ValueError("That part of the database is restricted.")
+        # Schema-qualified function calls are restricted to pg_catalog. This
+        # blocks a user-created function such as public.read_secret() from
+        # bypassing the approved built-in function list by sharing a built-in name.
+        for match in re.finditer(r"\b([a-z_][a-z0-9_$]*)\s*\.\s*([a-z_][a-z0-9_$]*)\s*\(", lowered):
+            if match.group(1) != "pg_catalog":
+                raise ValueError("Only approved pg_catalog functions may be schema-qualified.")
 
         try:
             statements = sqlglot.parse(
@@ -137,6 +172,8 @@ class SQLValidationAgent:
             )
 
         for select in tree.find_all(exp.Select):
+            if select.args.get("locks"):
+                raise ValueError("Row-locking SELECT clauses are not allowed.")
             for expression in select.expressions:
                 target = (
                     expression.this
@@ -154,15 +191,37 @@ class SQLValidationAgent:
                 ):
                     raise ValueError("SELECT * is not allowed")
 
+        allowed_functions = set(self.SAFE_FUNCTION_NAMES)
+        allowed_functions.update(
+            item.strip().casefold()
+            for item in __import__("os").getenv("DATAMIND_ALLOWED_SQL_FUNCTIONS", "").split(",")
+            if item.strip()
+        )
         for function in tree.find_all(exp.Func):
-            name = function.name.casefold()
-            if name in self.BLOCKED_FUNCTION_NAMES:
+            # CASE and date_trunc are built-in syntax that sqlglot reports under
+            # its own names. Matched by node type, so a user function that
+            # happens to be called "case" or "timestamp_trunc" is still refused.
+            if isinstance(function, (exp.Case, exp.If, exp.TimestampTrunc, exp.Connector)):
+                continue
+            # Anonymous functions expose the source identifier through .name;
+            # known PostgreSQL functions expose their canonical name through sql_name().
+            # Only unknown (anonymous) calls carry their name in .name. For a
+            # known function .name is its argument, e.g. "NULL" in a cast.
+            raw_name = function.name if isinstance(function, exp.Anonymous) else ""
+            if not raw_name:
+                try:
+                    raw_name = function.sql_name()
+                except Exception:
+                    raw_name = ""
+            name = str(raw_name or "").casefold()
+            if name in self.BLOCKED_FUNCTION_NAMES or name.startswith(self.BLOCKED_FUNCTION_PREFIXES):
                 raise ValueError(
-                    f"Restricted SQL function '{function.name}' is not allowed."
+                    f"Restricted SQL function '{name or 'unknown'}' is not allowed."
                 )
-            if name.startswith(self.BLOCKED_FUNCTION_PREFIXES):
+            if not name or name not in allowed_functions:
                 raise ValueError(
-                    f"Restricted SQL function '{function.name}' is not allowed."
+                    f"SQL function '{name or 'unknown'}' is not in DataMind's approved built-in function list. "
+                    "An administrator may add a trusted function through DATAMIND_ALLOWED_SQL_FUNCTIONS."
                 )
 
         for star in tree.find_all(exp.Star):
@@ -223,6 +282,12 @@ class SQLValidationAgent:
                         "in the connected schema."
                     )
                 table_key = available_tables[matches[0]]
+                if (schema[table_key].get("object_type") == "foreign_table"
+                        and os.getenv("DATAMIND_ALLOW_FOREIGN_TABLES", "false").casefold() != "true"):
+                    raise ValueError(
+                        f"Foreign table '{table_key}' is disabled by DataMind policy. "
+                        "An administrator must explicitly enable DATAMIND_ALLOW_FOREIGN_TABLES."
+                    )
                 if table_key not in referenced_tables:
                     referenced_tables.append(table_key)
                 for alias in {name, table.alias_or_name.casefold()}:
@@ -247,6 +312,13 @@ class SQLValidationAgent:
                 raise ValueError("NATURAL JOIN is not allowed; name the join columns.")
             visible = set().union(*table_columns.values()) if table_columns else set()
             for join in joins:
+                # USING between CTEs joins their output names (e.g. period_start),
+                # which are not table columns. Their bodies are checked above.
+                select = join.parent
+                source = select.args.get("from_") or select.args.get("from")
+                sources = [source.this if source else None] + [j.this for j in select.args.get("joins") or []]
+                if all(isinstance(item, exp.Table) and is_cte_reference(item) for item in sources):
+                    continue
                 for identifier in join.args.get("using") or []:
                     if identifier.name.casefold() not in visible:
                         raise ValueError(f"Column '{identifier.name}' is not available.")

@@ -60,8 +60,8 @@ def test_summary_endpoint_and_role(client, monkeypatch):
     body = client.get("/insights/summary", params=PARAMS).json()
     assert body["highlights"] and body["recommendations"]
     assert {r["priority"] for r in body["recommendations"]} <= {"high", "medium", "low"}
-    monkeypatch.setenv("DATAMIND_USERS", "v:pw:viewer")
-    token = base64.b64encode(b"v:pw").decode()
+    monkeypatch.setenv("DATAMIND_USERS", "v:strong-password:viewer")
+    token = base64.b64encode(b"v:strong-password").decode()
     assert client.get("/insights/summary", params=PARAMS,
                       headers={"Authorization": f"Basic {token}"}).status_code == 403
 
@@ -73,10 +73,10 @@ def test_error_is_json_detail_the_page_can_show(client):
 
 
 def test_viewer_cannot_download_but_analyst_can(client, monkeypatch):
-    monkeypatch.setenv("DATAMIND_USERS", "v:pw:viewer,a:pw:analyst")
+    monkeypatch.setenv("DATAMIND_USERS", "v:strong-password:viewer,a:strong-password:analyst")
 
     def get(name):
-        token = base64.b64encode(f"{name}:pw".encode()).decode()
+        token = base64.b64encode(f"{name}:strong-password".encode()).decode()
         return client.get("/insights/report.xlsx", params=PARAMS, headers={"Authorization": f"Basic {token}"})
 
     viewer = get("v")
@@ -102,8 +102,8 @@ def test_export_unknown_table_is_refused(client):
 
 
 def test_viewer_cannot_export(client, monkeypatch):
-    monkeypatch.setenv("DATAMIND_USERS", "v:pw:viewer")
-    token = base64.b64encode(b"v:pw").decode()
+    monkeypatch.setenv("DATAMIND_USERS", "v:strong-password:viewer")
+    token = base64.b64encode(b"v:strong-password").decode()
     response = client.get("/insights/export.csv", params={"table": "sales"},
                           headers={"Authorization": f"Basic {token}"})
     assert response.status_code == 403

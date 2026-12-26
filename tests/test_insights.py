@@ -81,3 +81,41 @@ def test_excel_report_has_summary_sheet_named_after_the_column():
     book = load_workbook(io.BytesIO(insights.excel_report(history, [("2026-01", 120.0)], quality, "sales.amount")))
     assert book.sheetnames[0] == "Summary"
     assert "sales.amount rose" in book["Summary"]["A2"].value
+
+
+def test_finance_summary_does_not_turn_missing_values_into_zero_or_fake_profit():
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE ledger (revenue NUMERIC, cogs NUMERIC, operating_expenses NUMERIC)"))
+        conn.execute(text("INSERT INTO ledger VALUES (100, 60, 10), (500, NULL, 20)"))
+    schema = {"ledger": {"columns": [
+        {"name": "revenue", "type": "NUMERIC"},
+        {"name": "cogs", "type": "NUMERIC"},
+        {"name": "operating_expenses", "type": "NUMERIC"},
+    ]}}
+    result = insights.finance_summary(
+        engine, schema, "ledger", "revenue", "cogs", "operating_expenses"
+    )
+    assert result["revenue"] == 300.0
+    assert result["cost_of_goods"] is None
+    assert "gross_profit" not in result
+    assert "net_profit" not in result
+    assert result["missing_values"]["cost_of_goods"] == 1
+    assert result["source_rows"] == 2
+
+
+def test_finance_summary_net_profit_uses_revenue_minus_cogs_minus_opex():
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE ledger (revenue NUMERIC, cogs NUMERIC, operating_expenses NUMERIC)"))
+        conn.execute(text("INSERT INTO ledger VALUES (1000, 400, 100), (500, 200, 50)"))
+    schema = {"ledger": {"columns": [
+        {"name": "revenue", "type": "NUMERIC"},
+        {"name": "cogs", "type": "NUMERIC"},
+        {"name": "operating_expenses", "type": "NUMERIC"},
+    ]}}
+    result = insights.finance_summary(
+        engine, schema, "ledger", "revenue", "cogs", "operating_expenses"
+    )
+    assert result["gross_profit"] == 900.0
+    assert result["net_profit"] == 750.0

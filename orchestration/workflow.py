@@ -1,12 +1,24 @@
-from database import dialect as db
+import atexit
 import hmac
+import logging
 import os
 import re
-import logging
+import sqlite3
+import time
+import sys
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import TypedDict
 from uuid import uuid4
 
+from dotenv import load_dotenv
+
+load_dotenv()
+os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
+
 import pandas as pd
+
+from database import dialect as db
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -18,10 +30,14 @@ from agents.sql_guard import BLOCKED_REPLY, contains_sql
 from agents.query_agent import QueryAgent
 from agents.sql_agent import SQLAgent
 from agents.write_agent import WriteAgent
-from analytics_tools import ai_share, chat
+from analytics_tools import ai_share, business_advice, chat
 from config import llm
 from database.executor import max_result_rows
-from analytics_tools.semantic_finance import plan_financial_query, sql_violations
+from analytics_tools.semantic_finance import (
+    plan_financial_query, sql_violations, profile_financial_values,
+    _financial_overview_requested,
+    discover_financial_fields, verify_financial_source_totals,
+)
 from database.executor import read_only_engine
 from agents.answer_agent import AnswerAgent
 from agents.validation_agent import SQLValidationAgent
@@ -48,6 +64,156 @@ from database.write_operations import (
 MAX_SQL_ATTEMPTS = 3
 logger = logging.getLogger(__name__)
 
+# A real checkpointer is important for approvals and interrupted workflows:
+# MemorySaver loses pending state whenever the process restarts.  PostgreSQL is
+# preferred in this PostgreSQL application; SQLite is a durable local fallback.
+_CHECKPOINTER = None
+_CHECKPOINTER_CONTEXTS = []
+_CHECKPOINTER_CONNECTIONS = []
+
+
+def _close_checkpoint_context(manager):
+    try:
+        manager.__exit__(None, None, None)
+    except Exception:
+        logger.warning("Could not close a LangGraph checkpoint connection", exc_info=True)
+
+
+def _checkpoint_postgres_url():
+    value = (os.getenv("LANGGRAPH_CHECKPOINT_DATABASE_URL")
+             or os.getenv("DATABASE_URL") or "").strip()
+    return re.sub(r"^(postgresql)(\+[^:]+)?://", r"\1://", value)
+
+
+def _checkpoint_schema():
+    value = os.getenv("DATAMIND_CHECKPOINT_SCHEMA", "datamind_internal").strip()
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", value):
+        raise ValueError("DATAMIND_CHECKPOINT_SCHEMA must be a lowercase PostgreSQL identifier.")
+    if value in {"public", "pg_catalog", "information_schema"} or value.startswith("pg_"):
+        raise ValueError("DATAMIND_CHECKPOINT_SCHEMA must be a dedicated application schema.")
+    return value
+
+
+def _prepare_checkpoint_database(database_url):
+    """Create an isolated checkpoint schema and set the checkpointer search path."""
+    from psycopg import sql
+    import psycopg
+
+    schema = _checkpoint_schema()
+    with psycopg.connect(database_url, autocommit=True) as connection:
+        connection.execute(
+            sql.SQL("CREATE SCHEMA IF NOT EXISTS {} ").format(sql.Identifier(schema))
+        )
+
+    parts = urlsplit(database_url)
+    params = parse_qsl(parts.query, keep_blank_values=True)
+    existing = next((value for key, value in params if key == "options"), "")
+    params = [(key, value) for key, value in params if key != "options"]
+    options = (existing + " " if existing else "") + f"-c search_path={schema},public"
+    params.append(("options", options))
+    checkpoint_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
+    return checkpoint_url, schema
+
+
+def _get_checkpointer():
+    """Create one durable saver shared by the compiled graph.
+
+    DATAMIND_CHECKPOINT_BACKEND accepts auto (default), postgres, sqlite, or
+    memory.  Auto prefers PostgreSQL and falls back to a private local SQLite
+    checkpoint file when PostgreSQL checkpoint setup is unavailable.
+    """
+    global _CHECKPOINTER
+    if _CHECKPOINTER is not None:
+        return _CHECKPOINTER
+
+    backend = os.getenv("DATAMIND_CHECKPOINT_BACKEND", "auto").strip().casefold()
+    if backend not in {"auto", "postgres", "sqlite", "memory"}:
+        raise ValueError(
+            "DATAMIND_CHECKPOINT_BACKEND must be auto, postgres, sqlite, or memory."
+        )
+
+    if backend in {"auto", "postgres"}:
+        manager = None
+        try:
+            from langgraph.checkpoint.postgres import PostgresSaver
+            database_url = _checkpoint_postgres_url()
+            if not database_url:
+                raise RuntimeError("DATABASE_URL is not configured for PostgreSQL checkpoints.")
+            os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
+            checkpoint_url, checkpoint_schema = _prepare_checkpoint_database(database_url)
+            manager = PostgresSaver.from_conn_string(checkpoint_url)
+            saver = manager.__enter__()
+            try:
+                saver.setup()
+            except Exception:
+                manager.__exit__(*sys.exc_info())
+                raise
+            _CHECKPOINTER_CONTEXTS.append(manager)
+            atexit.register(_close_checkpoint_context, manager)
+            _CHECKPOINTER = saver
+            logger.info("LangGraph checkpoints are stored in PostgreSQL schema %s.", checkpoint_schema)
+            return _CHECKPOINTER
+        except Exception as error:
+            if backend == "postgres":
+                raise RuntimeError(
+                    "PostgreSQL LangGraph checkpoint setup failed. Check "
+                    "langgraph-checkpoint-postgres, DATABASE_URL and database CREATE privileges."
+                ) from error
+            logger.warning(
+                "PostgreSQL checkpoint setup unavailable (%s); trying SQLite fallback. Cause follows:",
+                type(error).__name__, exc_info=True,
+            )
+
+    if backend in {"auto", "sqlite"}:
+        try:
+            from langgraph.checkpoint.sqlite import SqliteSaver
+            default_path = Path(__file__).resolve().parents[1] / "database" / "datamind_checkpoints.sqlite3"
+            checkpoint_path = Path(os.getenv("DATAMIND_CHECKPOINT_SQLITE_PATH", str(default_path))).expanduser()
+            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(str(checkpoint_path), timeout=30, check_same_thread=False)
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("PRAGMA busy_timeout=30000")
+            try:
+                os.chmod(checkpoint_path, 0o600)
+            except OSError:
+                pass
+            saver = SqliteSaver(connection)
+            saver.setup()
+            _CHECKPOINTER_CONNECTIONS.append(connection)
+            atexit.register(connection.close)
+            _CHECKPOINTER = saver
+            logger.info("LangGraph checkpoints are stored in local SQLite: %s", checkpoint_path)
+            return _CHECKPOINTER
+        except Exception as error:
+            if backend == "sqlite":
+                raise RuntimeError(
+                    "SQLite LangGraph checkpoint setup failed. Install "
+                    "langgraph-checkpoint-sqlite and check the checkpoint path."
+                ) from error
+            allow_memory_fallback = os.getenv(
+                "DATAMIND_ALLOW_MEMORY_CHECKPOINT_FALLBACK", "false"
+            ).strip().casefold() in {"1", "true", "yes", "on"}
+            if not allow_memory_fallback:
+                raise RuntimeError(
+                    "Persistent LangGraph checkpointing is unavailable. PostgreSQL setup failed "
+                    "and SQLite checkpoint setup also failed. Install the checkpoint dependencies, "
+                    "check DATABASE_URL or DATAMIND_CHECKPOINT_SQLITE_PATH, or explicitly set "
+                    "DATAMIND_ALLOW_MEMORY_CHECKPOINT_FALLBACK=true only for temporary development."
+                ) from error
+            logger.warning(
+                "SQLite checkpoint setup unavailable (%s); explicit in-memory fallback enabled. "
+                "Pending workflows will NOT survive a restart.",
+                type(error).__name__,
+            )
+
+    # In-memory mode is available only when explicitly selected via
+    # DATAMIND_CHECKPOINT_BACKEND=memory or explicit fallback opt-in.
+    _CHECKPOINTER = MemorySaver(
+        serde=JsonPlusSerializer(pickle_fallback=False)
+    )
+    return _CHECKPOINTER
+
 
 class AgentState(TypedDict, total=False):
 
@@ -56,6 +222,8 @@ class AgentState(TypedDict, total=False):
     user_id: str
 
     conversation_context: str
+    conversation_state: dict
+    date_range: dict
     last_tables: list
 
     response: str
@@ -69,6 +237,7 @@ class AgentState(TypedDict, total=False):
     unsupported_request: str
     financial_pending: dict
     financial_confirmed: dict
+    financial_pending: dict
     financial_plan: dict
 
     sql: str
@@ -129,47 +298,23 @@ schema_cleanup_agent = SchemaCleanupAgent(permission_service)
 error_recovery_agent = ErrorRecoveryAgent()
 
 
-_REVENUE_HINTS = (
-    "revenue", "sales", "income", "turnover", "line_total", "order_total",
-    "total_price", "total_amount", "sale_amount",
-)
-_COST_HINTS = ("cost", "expense", "spend", "expenditure", "cogs")
-_REVENUE_TABLE_WORDS = {
-    "revenue", "sales", "sale", "income", "order", "orders", "invoice",
-    "invoices", "payment", "payments", "transaction", "transactions",
-}
-_COST_TABLE_WORDS = {
-    "cost", "costs", "expense", "expenses", "spend", "spending",
-    "expenditure", "purchase", "purchases",
-}
 _FINANCIAL_QUESTION_WORDS = {
     "profit", "profitability", "loss", "losses", "margin", "margins",
     "revenue", "sales", "income", "earnings", "expense", "expenses",
-    "cost", "costs", "spend", "spending", "expenditure",
+    "cost", "costs", "spend", "spending", "expenditure", "cogs",
 }
 
 
-def _any_hint(columns, hints):
-    return any(hint in column for column in columns for hint in hints)
-
-
 def _financial_tables(schema):
-    """Tables that look like they hold revenue, cost, expense or profit data."""
-    found = []
-    for table_name, table in sorted(schema.items()):
-        tokens = set(
-            re.findall(r"[a-z0-9]+", table_name.rsplit(".", 1)[-1].casefold())
-        )
-        columns = {
-            re.sub(r"[^a-z0-9]+", "_", item["name"].casefold()).strip("_")
-            for item in table["columns"]
-        }
-        if (
-            _any_hint(columns, _REVENUE_HINTS + _COST_HINTS + ("profit",))
-            or tokens & (_REVENUE_TABLE_WORDS | _COST_TABLE_WORDS)
-        ):
-            found.append(table_name)
-    return found
+    """Find money-related tables through the shared semantic discovery rules."""
+    fields = discover_financial_fields(schema)
+    roles = ("revenue", "cogs", "operating_expenses")
+    tables = {
+        candidate["table"]
+        for role in roles
+        for candidate in fields.get(role, {}).get("candidates", [])
+    }
+    return sorted(tables)
 
 
 def is_greeting(question: str):
@@ -389,10 +534,10 @@ def analysis_request(question: str, schema_loader, last_tables=()):
 
 
 def analyse_tables_node(state: AgentState):
-    """Reads the table(s) and returns the AI's analysis instead of SQL.
+    """Reads selected tables and computes privacy-preserving aggregates locally.
 
-    Asking for the analysis is what lets the AI see the data: personal and
-    restricted columns are still removed, and only a sample and totals are sent."""
+    Raw records remain inside DataMind. Only aggregate output is displayed;
+    nothing from the table read is forwarded to Gemini or Groq."""
     def reply(text, tables=()):
         return {
             "response": text,
@@ -401,8 +546,9 @@ def analyse_tables_node(state: AgentState):
         }
 
     if os.getenv("DATAMIND_ALLOW_AI_ANALYSIS", "false").strip().casefold() != "true":
-        return reply("AI reading of data is turned off. No rows were sent. An administrator can "
-                     "enable it with DATAMIND_ALLOW_AI_ANALYSIS=true.")
+        return reply("Private local table analysis is turned off. No rows were sent. "
+                     "An administrator can enable the local analysis option with "
+                     "DATAMIND_ALLOW_AI_ANALYSIS=true.")
     schema = _visible_schema_or_empty()
     names = analysis_request(state["question"], lambda: schema, state.get("last_tables"))
     if not names:
@@ -444,20 +590,21 @@ def analyse_tables_node(state: AgentState):
         )
     except ValueError as error:
         return reply(str(error), names)
-    logger.info("AI analysis: user=%s rows=%s columns=%s", state.get("user_id"),
-                shared["rows_summarised"], len(shared["columns"]))
+    logger.info("Private local analysis: user=%s rows=%s columns=%s; external_data_sent=false",
+                state.get("user_id"), shared["rows_summarised"], len(shared["columns"]))
     try:
-        answer = ai_share.analyse(state["question"], payload, llm, shared["withheld"])
+        # Never forward raw values, samples, or query results to Gemini/Groq.
+        answer = ai_share.analyse(state["question"], payload, withheld=shared["withheld"])
     except Exception as error:
-        logger.warning("AI analysis failed (%s)", type(error).__name__)
-        return reply("The AI model could not analyse this data. Try again.", names)
-    note = (f"Based on {shared['rows_sampled']} sample rows and totals over "
-            f"{shared['rows_summarised']} rows.")
+        logger.warning("Local table analysis failed (%s)", type(error).__name__)
+        return reply("Local analysis could not be completed. Try again or use a grouped database question.", names)
+    note = (f"Calculated locally from {shared['rows_summarised']:,} rows. "
+            "No database rows or query results were sent to an external AI model.")
     if cut_short:
         note += f" Only the first {ANALYSIS_ROW_LIMIT:,} rows of {', '.join(cut_short)} were read."
     if shared["withheld"]:
         note += f" Held back for privacy: {', '.join(shared['withheld'])}."
-    return reply(f"{answer or 'The AI model returned no answer.'}\n\n{note}", names)
+    return reply(f"{answer or 'No local summary could be produced.'}\n\n{note}", names)
 
 
 def blocked_sql_node(state: AgentState):
@@ -480,12 +627,41 @@ def route_question(state: AgentState):
         return "table_names"
     if is_greeting(state["question"]):
         return "greeting"
-    if chat.match(state["question"], _visible_schema_or_empty()):
+    if business_advice.requested(state["question"]):
+        return "advice"
+    shortcut = chat.match(state["question"], _visible_schema_or_empty())
+    # Financial shortcuts bypass the semantic finance planner and its date,
+    # discount and Python verification safeguards. Route them through SQL.
+    if shortcut and shortcut[0] not in {"sales", "profit", "forecast", "business"}:
         return "insights"
-    if analysis_request(state["question"], _visible_schema_or_empty,
-                        state.get("last_tables")) is not None:
+    if (not _financial_overview_requested(state["question"])
+            and analysis_request(state["question"], _visible_schema_or_empty,
+                                 state.get("last_tables")) is not None):
         return "analyse_tables"
     return "query"
+
+
+def advice_node(state: AgentState):
+    """Recommendations from locally computed aggregates; no rows go to an LLM."""
+    schema = _visible_schema_or_empty()
+
+    def fetch(question):
+        plan = financial_node({**state, "question": question, "schema": schema})["financial_plan"]
+        if "sql" not in plan:
+            return [], plan.get("unsupported") or plan.get("clarify") or "not available"
+        if not permission_service.validate_read(
+                plan["sql"], schema=schema, user_id=state.get("user_id")).get("allowed"):
+            return [], "not permitted for your account"
+        try:
+            return database_agent.run(plan["sql"]).get("rows", []), ""
+        except Exception:
+            logger.exception("Recommendation query failed")
+            return [], "the query failed"
+
+    return {
+        "response": business_advice.build(fetch),
+        "database_result": {"columns": [], "rows": [], "row_count": 0},
+    }
 
 
 def insights_node(state: AgentState):
@@ -500,7 +676,7 @@ def insights_node(state: AgentState):
                     data=[{found[1][2]: key, found[1][1]: value} for key, value in best],
                     x=found[1][2],
                     y=found[1][1],
-                    output_path=visualization_agent.output_dir / "chat_charts" / f"{uuid4().hex}.html",
+                    output_path=visualization_agent.output_dir / "chat_charts" / f"{state.get('conversation_id', '')}-{uuid4().hex}.html",
                 )
         except Exception:
             logger.exception("Could not chart the sales summary")
@@ -515,8 +691,23 @@ def _confirmed_answer(state):
     """Turns a reply such as "public.sales.net_sales" back into the original question."""
     pending = state.get("financial_pending") or {}
     reply = state.get("question", "").casefold()
-    chosen = [o for o in pending.get("options", []) if o.casefold() in reply]
-    chosen = [o for o in chosen if not any(o != x and o in x for x in chosen)]
+    if pending.get("role") == "expense_type":
+        if "cogs" in reply or "direct product" in reply:
+            chosen = ["cogs"]
+        elif "operating" in reply and "expense" in reply or "opex" in reply:
+            chosen = ["operating_expenses"]
+        else:
+            chosen = []
+    else:
+        chosen = [o for o in pending.get("options", []) if o.casefold() in reply]
+        chosen = [o for o in chosen if not any(o != x and o in x for x in chosen)]
+        if not chosen:
+            # "gross_profit column" or "deduct  them": accept the column name alone.
+            words = set(re.findall(r"[a-z0-9_]+", reply))
+            chosen = [o for o in pending.get("options", [])
+                      if o.split(" x ")[0].rsplit(".", 1)[-1].casefold() in words]
+        if not chosen and pending.get("role") == "discount_treatment" and words & {"included", "net"}:
+            chosen = ["already included"]
     if len(chosen) != 1:
         return {"financial_pending": {}}
     return {
@@ -527,10 +718,49 @@ def _confirmed_answer(state):
 
 
 def financial_node(state: AgentState):
+    schema = _visible_schema_or_empty() or state.get("schema", {})
+    # Limit local value sampling to candidate money tables and their immediate
+    # FK neighbours (where order/expense status and date columns commonly live).
+    # The full visible schema is still supplied to the planner for safe JOIN paths.
+    try:
+        financial_roots = set(_financial_tables(schema))
+        profile_tables = set(financial_roots)
+        for table_name in financial_roots:
+            details = schema.get(table_name, {})
+            for relation in [*details.get("foreign_keys", []), *details.get("inferred_foreign_keys", [])]:
+                target = relation.get("references")
+                if target in schema:
+                    profile_tables.add(target)
+        for child_name, child_meta in schema.items():
+            linked_to_finance = any(
+                relation.get("references") in financial_roots
+                for relation in [*child_meta.get("foreign_keys", []), *child_meta.get("inferred_foreign_keys", [])]
+            )
+            has_filter_column = any(
+                set(re.findall(r"[a-z0-9]+", str(column.get("name", "")).casefold()))
+                & {"status", "state", "date", "time", "created", "updated"}
+                for column in child_meta.get("columns", [])
+            )
+            if linked_to_finance and has_filter_column:
+                profile_tables.add(child_name)
+        # No column is recognisably revenue: sample the other tables too, locally,
+        # so likely columns can be offered for confirmation.
+        if not discover_financial_fields(schema)["revenue"]["candidates"]:
+            profile_tables = set(schema)
+        profile_schema = {name: schema[name] for name in profile_tables if name in schema}
+        profiles = (
+            profile_financial_values(profile_schema, read_only_engine)
+            if profile_schema else {}
+        )
+    except Exception:
+        logger.exception("Local financial value profiling failed; using schema semantics only")
+        profiles = {}
     plan = plan_financial_query(
         state["question"],
-        _visible_schema_or_empty() or state.get("schema", {}),
+        schema,
         state.get("financial_confirmed"),
+        value_profiles=profiles,
+        date_range=state.get("date_range"),
     )
     if "clarify" in plan:
         return {
@@ -557,9 +787,9 @@ def route_after_financial(state: AgentState):
 
 
 def begin_request_node(state: AgentState):
-
+    confirmed_state = _confirmed_answer(state)
     return {
-        **_confirmed_answer(state),
+        **confirmed_state,
         "financial_plan": {},
         "response": "",
         "conversation_id": state.get("conversation_id", ""),
@@ -588,7 +818,13 @@ def begin_request_node(state: AgentState):
         "permission_status": {},
         "verification_status": {},
         "error_details": {},
-        "conversation_context": state.get("conversation_context", ""),
+        # A picked option resumes the original question as it was, so the
+        # earlier back-and-forth must not make it look ambiguous again.
+        "conversation_context": "" if "question" in confirmed_state else state.get("conversation_context", ""),
+        "conversation_state": state.get("conversation_state", {}),
+        "date_range": state.get("date_range"),
+        "financial_confirmed": confirmed_state.get("financial_confirmed", state.get("financial_confirmed", {})),
+        "financial_pending": confirmed_state.get("financial_pending", state.get("financial_pending", {})),
     }
 
 
@@ -1504,6 +1740,19 @@ def clarification_node(state: AgentState):
     return {}
 
 
+def _is_financial_question(state: AgentState) -> bool:
+    question_words = set(re.findall(r"[a-z]+", str(state.get("question", "")).casefold()))
+    finance_words = _FINANCIAL_QUESTION_WORDS | {
+        "discount", "discounts", "rebate", "rebates", "tax", "gst", "vat",
+        "cashflow", "cash", "receivable", "receivables", "payable", "payables",
+        "accounting", "financial", "net", "gross",
+    }
+    metric = str((state.get("intent") or {}).get("metric") or "").casefold()
+    return bool(question_words & finance_words) or any(
+        token in metric for token in ("revenue", "sales", "profit", "expense", "cost", "margin", "discount")
+    )
+
+
 def route_after_schema(state: AgentState):
     if state.get("unsupported_request"):
         return "unsupported"
@@ -1512,7 +1761,9 @@ def route_after_schema(state: AgentState):
     if state["intent"]["action"] == "schema_advice":
         return "schema_response"
     if state["intent"]["action"] == "read":
-        return "query_plan"
+        # Financial profiling reads local samples and is unnecessary for
+        # ordinary CRUD/report questions. Only route money questions through it.
+        return "financial" if _is_financial_question(state) else "query_plan"
     return "write_plan"
 
 
@@ -1807,7 +2058,7 @@ def validation_node(state: AgentState):
             state["sql"],
             schema=state.get("schema"),
         )
-        problem = sql_violations(result["sql"], state.get("question", ""))
+        problem = sql_violations(result["sql"], state.get("question", ""), schema=state.get("schema"))
         if problem:
             raise ValueError(problem)
     except ValueError as exc:
@@ -2000,18 +2251,51 @@ def analytics_node(state: AgentState):
 
 def verification_node(state: AgentState):
     analytics_result = dict(state.get("analytics_result") or {})
+    financial_plan = state.get("financial_plan") or {}
     status = result_verification_agent.run(
         database_result=state["database_result"],
         analytics_result=analytics_result,
         intent=state["intent"],
+        financial_plan=financial_plan,
     )
+
+    # A second, independent runtime calculation reads source measures locally
+    # and recomputes totals with Decimal in Python. Raw data never reaches an LLM.
+    measures = financial_plan.get("financial_measures") or {}
+    if measures:
+        source_check = verify_financial_source_totals(
+            read_only_engine,
+            state.get("schema") or _visible_schema_or_empty(),
+            measures,
+            state.get("database_result", {}).get("rows", []),
+            date_range=state.get("date_range"),
+            period=financial_plan.get("financial_period"),
+            ranking_dimension=financial_plan.get("financial_ranking_dimension"),
+            max_rows=int(os.getenv("DATAMIND_FINANCIAL_VERIFY_MAX_ROWS", "250000")),
+        )
+        status["source_financial_check"] = source_check
+        if source_check.get("status") == "failed":
+            status["verified"] = False
+            status["status"] = "failed"
+            status.setdefault("errors", []).extend(source_check.get("errors", []))
+        elif source_check.get("status") == "verified":
+            status["financial_checks"] = int(status.get("financial_checks", 0)) + int(source_check.get("checks", 0))
+            status.setdefault("warnings", []).append(
+                f"Independent Python source verification passed ({source_check.get('checks', 0)} checks; "
+                f"{source_check.get('source_rows_scanned', 0):,} local rows scanned)."
+            )
+        else:
+            status.setdefault("warnings", []).append(
+                "Independent Python source verification was skipped: " + str(source_check.get("reason", "not available"))
+            )
+
     if not status.get("verified"):
         analytics_result = {
             **analytics_result,
             "metrics": {},
             "message": (
-                "The local summary could not be verified, so totals were "
-                "omitted. The retrieved rows are shown below."
+                "The local financial or analytical summary could not be verified, so derived totals were "
+                "omitted. The retrieved result rows are shown for inspection."
             ),
         }
     return {
@@ -2042,86 +2326,169 @@ def _infer_chart_type(question, intent):
     return "bar"
 
 
+def _chart_measure_score(column, question, values):
+    """Score numeric chart measures using request terms and semantic tokens."""
+    tokens = set(re.findall(r"[a-z0-9]+", str(column).casefold()))
+    question_tokens = set(re.findall(r"[a-z0-9]+", str(question).casefold()))
+    if not tokens or tokens & {"id", "index", "serial", "sequence", "year", "month", "day"}:
+        return -100
+    if tokens & {"rate", "pct", "percent", "percentage", "ratio"} and not question_tokens & {"margin", "rate", "percentage", "percent"}:
+        return -20
+    score = 0
+    concepts = {
+        "revenue": {"revenue", "sales", "sale", "income", "turnover", "billing"},
+        "gross_profit": {"gross", "profit"},
+        "net_profit": {"net", "profit"},
+        "cogs": {"cogs", "cost", "goods"},
+        "expense": {"expense", "expenses", "spend", "overhead"},
+        "margin": {"margin", "rate", "pct", "percent"},
+        "quantity": {"quantity", "qty", "units"},
+        "orders": {"order", "orders", "count"},
+    }
+    for phrase, words in concepts.items():
+        if phrase.replace("_", " ") in " ".join(question_tokens) or (words & question_tokens):
+            score += 25 * len(tokens & words)
+        score += 4 * len(tokens & words)
+    if tokens & {"total", "amount", "value", "extended"}:
+        score += 2
+    try:
+        clean = pd.to_numeric(values, errors="coerce").dropna()
+        if clean.empty:
+            return -100
+        distinct_ratio = clean.nunique() / max(1, len(clean))
+        if distinct_ratio > 0.95 and len(clean) > 20 and not tokens & {"revenue", "sales", "profit", "cost", "amount", "total", "price"}:
+            score -= 15
+        if (clean % 1 != 0).any():
+            score += 2
+    except Exception:
+        return -100
+    return score
+
+
 def visualization_node(state: AgentState):
     if not state["intent"].get("wants_visualization", False):
-        return {
-            "chart_path": ""
-        }
+        return {"chart_path": ""}
 
     data = pd.DataFrame(state.get("database_result", {}).get("rows", []))
-
     if data.empty or len(data.columns) < 2 or len(data) < 2:
-        return {
-            "chart_path": ""
-        }
+        return {"chart_path": ""}
 
     numeric_columns = []
     for column in data.columns:
-        numeric_values = pd.to_numeric(
-            data[column],
-            errors="coerce"
-        )
+        numeric_values = pd.to_numeric(data[column], errors="coerce")
         if numeric_values.notna().any():
             data[column] = numeric_values
             numeric_columns.append(column)
-
     if not numeric_columns:
-        return {
-            "chart_path": ""
-        }
+        return {"chart_path": ""}
 
-    dimensions = [
-        column
-        for column in data.columns
-        if column not in numeric_columns
-    ]
-    if dimensions:
-        x = dimensions[0]
-        y = numeric_columns[0]
+    question = str(state.get("question", "")).casefold()
+    series = ["revenue", "operating_expenses"]
+    if {"period_start", *series} <= set(data.columns) and "currency_code" not in data.columns:
+        long = data.melt(id_vars="period_start", value_vars=series,
+                         var_name="measure", value_name="amount")
+        long["period_start"] = pd.to_datetime(long["period_start"], errors="coerce", utc=True)
+        thread_id = state.get("conversation_id") or "chat"
+        try:
+            path = visualization_agent.run(
+                data=long.sort_values("period_start"), chart_type="line",
+                x="period_start", y="amount", color="measure",
+                title="Monthly revenue vs operating expenses", x_title="Month",
+                y_title="Amount", value_format="currency",
+                output_path=visualization_agent.output_dir / "chat_charts" / f"{thread_id}-{uuid4().hex}.html")
+        except Exception:
+            logger.exception("Could not generate the comparison chart")
+            path = ""
+        return {"chart_path": path or ""}
+    dimensions = [column for column in data.columns if column not in numeric_columns]
+    date_columns = [column for column in dimensions
+                    if any(term in str(column).casefold() for term in ("date", "period", "month", "year", "time"))]
+
+    scored = sorted(
+        ((_chart_measure_score(column, question, data[column]), str(column)) for column in numeric_columns),
+        key=lambda item: (item[0], item[1]), reverse=True,
+    )
+    y = scored[0][1] if scored and scored[0][0] > -100 else None
+    if y is None:
+        return {"chart_path": ""}
+
+    chart_type = _infer_chart_type(question, state["intent"])
+    if date_columns and chart_type in {"line", "area"}:
+        x = date_columns[0]
+    elif dimensions:
+        preferred_dimension_terms = [
+            word for word in ("category", "product", "customer", "employee", "department", "city", "segment", "status", "payment", "channel")
+            if word in question
+        ]
+        x = next((column for term in preferred_dimension_terms
+                  for column in dimensions if term in str(column).casefold()), dimensions[0])
     elif len(numeric_columns) > 1:
-        x, y = numeric_columns[:2]
+        x = next((column for column in numeric_columns if column != y), numeric_columns[0])
+        if chart_type != "scatter":
+            chart_type = "scatter"
     else:
-        return {
-            "chart_path": ""
-        }
+        return {"chart_path": ""}
 
-    chart_type = _infer_chart_type(state.get("question", ""), state["intent"])
-    if chart_type == "scatter":
-        if len(numeric_columns) > 1:
-            x, y = numeric_columns[:2]
-        else:
-            chart_type = "bar"
+    if chart_type == "scatter" and len(numeric_columns) > 1:
+        x = next((column for column in numeric_columns if column != y), numeric_columns[0])
 
+    # Currency values from different currencies must not be silently added.
+    currency_columns = [column for column in data.columns
+                        if "currency" in re.findall(r"[a-z0-9]+", str(column).casefold())]
+    currency_column = currency_columns[0] if len(currency_columns) == 1 else None
+    currency_values = []
+    if currency_column:
+        currency_values = sorted({str(value).strip().upper() for value in data[currency_column].dropna() if str(value).strip()})
+    currency_color = currency_column if len(currency_values) > 1 else None
+
+    # Consolidate repeated category/date rows. Use mean for requested averages,
+    # otherwise sum additive values; margin percentages are averaged explicitly.
+    group_by = [x] + ([currency_color] if currency_color and currency_color != x else [])
+    if chart_type in {"bar", "hbar", "pie", "donut", "line", "area"} and x in data.columns and y in numeric_columns:
+        if data.duplicated(group_by).any():
+            aggregation = "mean" if any(term in question for term in ("average", "avg", "mean")) or "margin" in str(y).casefold() else "sum"
+            data = data.groupby(group_by, dropna=False, as_index=False)[y].agg(aggregation)
+        if chart_type in {"bar", "hbar", "pie", "donut"}:
+            data = data.sort_values(y, ascending=False, na_position="last")
+        elif chart_type in {"line", "area"} and x in date_columns:
+            data[x] = pd.to_datetime(data[x], errors="coerce")
+            data = data.sort_values(x, ascending=True, na_position="last")
     if len(data) > 50 and chart_type not in ("scatter", "histogram"):
-        data = (
-            data.nlargest(50, y)
-            if y in numeric_columns
-            else data.head(50)
+        data = data.head(50)
+
+    metric_label = str(y).replace("_", " ").title()
+    dimension_label = str(x).replace("_", " ").title()
+    title = (f"{metric_label} over time" if chart_type in {"line", "area"} and x in date_columns
+             else f"{metric_label} by {dimension_label}")
+    currency_code = currency_values[0] if len(currency_values) == 1 else None
+    value_format = "percentage" if "margin" in str(y).casefold() or "pct" in str(y).casefold() else (
+        f"currency:{currency_code}" if currency_code else (
+            "currency" if any(token in str(y).casefold() for token in ("revenue", "sales", "profit", "cost", "expense", "amount", "total")) else "number"
         )
+    )
+    if currency_color:
+        metric_label += " (separate currency series)"
+        title += " by Currency"
 
     thread_id = state.get("conversation_id") or "chat"
-    output_path = (
-        visualization_agent.output_dir
-        / "chat_charts"
-        / f"{thread_id}-{uuid4().hex}.html"
-    )
+    output_path = visualization_agent.output_dir / "chat_charts" / f"{thread_id}-{uuid4().hex}.html"
     try:
         path = visualization_agent.run(
             data=data,
             chart_type=chart_type,
             x=x,
             y=y,
+            color=currency_color,
+            title=title,
+            x_title=dimension_label,
+            y_title=metric_label,
+            value_format=value_format,
             output_path=output_path,
         )
     except Exception:
         logger.exception("Could not generate a chart for the query result")
-        return {
-            "chart_path": ""
-        }
-
-    return {
-        "chart_path": path or ""
-    }
+        return {"chart_path": ""}
+    return {"chart_path": path or ""}
 
 
 def route_after_analytics(state: AgentState):
@@ -2249,16 +2616,120 @@ def answer_node(state: AgentState):
             )
         }
 
+    financial_plan = state.get("financial_plan") or {}
+    verification_status = state.get("verification_status") or {}
+    if financial_plan.get("financial_sources") and not verification_status.get("verified", True):
+        return {
+            "answer": (
+                "I retrieved a financial result, but its independent verification did not pass. "
+                "I have withheld the calculated financial answer rather than risk showing an incorrect figure. "
+                "Please check the source columns, discount treatment and missing values before retrying."
+            )
+        }
+
+    aggregate_result = False
+    try:
+        parsed_query = sqlglot.parse_one(state.get("sql", ""), read="postgres")
+        aggregate_result = bool(
+            parsed_query.find(exp.AggFunc)
+            or parsed_query.args.get("group")
+            or parsed_query.args.get("having")
+        )
+    except Exception:
+        logger.debug("Could not classify result as aggregate SQL")
     answer = answer_agent.run(
         row_count=row_count,
         rows=rows,
         metrics=state["analytics_result"].get("metrics", {}),
         analytics_message=state["analytics_result"].get("message", ""),
         question=state["question"],
+        aggregate_result=aggregate_result,
     )
-    financial_plan = state.get("financial_plan") or {}
+    if financial_plan.get("financial_sources"):
+        answer = answer.replace("The query returned an aggregated result row. It represents a "
+                                "calculation, not a single source record.", "Here are the results.")
     sources = financial_plan.get("financial_sources") or {}
     gaps = financial_plan.get("financial_gaps") or {}
+    applied_filters = financial_plan.get("financial_filters") or {}
+    if applied_filters:
+        readable_filters = []
+        for role, filters in applied_filters.items():
+            for item in filters:
+                values = ", ".join(map(str, item.get("values", [])))
+                readable_filters.append(
+                    f"{role.replace('_', ' ')} uses {item.get('column')} = {values}"
+                )
+        answer += "\nApplied validated source filters: " + "; ".join(readable_filters) + "."
+    # Add deterministic highlights for common financial result shapes. The
+    # underlying table remains available in the UI; these summaries are derived
+    # only from verified local PostgreSQL result rows.
+    if financial_plan.get("financial_time_series"):
+        series_rows = [row for row in rows if row.get("period_start") is not None and row.get("revenue") is not None]
+        if series_rows:
+            def _period_label(value):
+                return str(value)[:7]
+            best_month = max(series_rows, key=lambda row: float(row.get("revenue") or 0))
+            worst_month = min(series_rows, key=lambda row: float(row.get("revenue") or 0))
+            currency_code = answer_agent._currency_from_rows(rows)
+            best_value = answer_agent._format_value("revenue", best_month.get("revenue"), currency_code)
+            worst_value = answer_agent._format_value("revenue", worst_month.get("revenue"), currency_code)
+            answer += (
+                f"\n\nBest-performing month by revenue: {_period_label(best_month['period_start'])} ({best_value}). "
+                f"Worst-performing month by revenue: {_period_label(worst_month['period_start'])} ({worst_value})."
+            )
+            latest = max(series_rows, key=lambda row: _period_label(row.get("period_start")))
+            growth = latest.get("revenue_growth_pct")
+            if growth is not None:
+                growth_text = answer_agent._format_value("revenue_growth_pct", growth, currency_code)
+                answer += f" Latest available month-over-month revenue growth: {growth_text}."
+    if financial_plan.get("financial_overview"):
+        currency_code = answer_agent._currency_from_rows(rows)
+        summary = next((row for row in rows if row.get("result_type", "summary") == "summary"), None)
+        department_rows = [row for row in rows if row.get("result_type") == "department" and row.get("department_expenses") is not None]
+        if summary:
+            metric_parts = []
+            for field, label in (
+                ("total_revenue", "Total revenue"), ("total_cogs", "COGS"),
+                ("gross_profit", "Gross profit"), ("total_operating_expenses", "Operating expenses"),
+                ("total_expenses", "Total expenses"), ("net_profit", "Net business profit"),
+            ):
+                if summary.get(field) is not None:
+                    metric_parts.append(f"{label}: {answer_agent._format_value(field, summary[field], currency_code)}")
+            if metric_parts:
+                answer += "\n\nFinancial summary: " + "; ".join(metric_parts) + "."
+        if department_rows:
+            highest = max(department_rows, key=lambda row: float(row.get("department_expenses") or 0))
+            amount = answer_agent._format_value("department_expenses", highest.get("department_expenses"), currency_code)
+            answer += f" Highest department expenses: {highest.get('department')} ({amount})."
+    # Show the ranked figures in the reply itself, not only in the result table.
+    ranked = [row for row in rows if row.get("contributor_type")
+              or (financial_plan.get("financial_ranking") and not row.get("ranking_group"))]
+    if ranked:
+        code = answer_agent._currency_from_rows(rows)
+        lines, position = [], {}
+        for row in ranked[:20]:
+            group = row.get("contributor_type") or ""
+            position[group] = position.get(group, 0) + 1
+            name = row.get("contributor", row.get("employee_name") or row.get("performer"))
+            figures = ", ".join(
+                f"{label} {answer_agent._format_value(field, row[field], code)}"
+                for field, label in (("revenue", "sales"), ("gross_profit", "gross profit"),
+                                     ("gross_margin_pct", "margin"),
+                                     ("operating_expenses", "expenses"))
+                if row.get(field) is not None)
+            lines.append(f"{position[group]}. {(group.title() + ' ') if group else ''}{name}: {figures}")
+        answer = "\n".join(lines)
+    if financial_plan.get("financial_ranking") and any(row.get("ranking_group") for row in rows):
+        top = next((row for row in rows if row.get("ranking_group") == "Top"), None)
+        bottom = next((row for row in rows if row.get("ranking_group") == "Bottom"), None)
+        if top:
+            name = top.get("employee_name") or top.get("performer") or "the top performer"
+            value = answer_agent._format_value("revenue", top.get("revenue"), answer_agent._currency_from_rows(rows))
+            answer += f"\n\nTop result by revenue: {name} ({value})."
+        if bottom:
+            name = bottom.get("employee_name") or bottom.get("performer") or "the lowest performer"
+            value = answer_agent._format_value("revenue", bottom.get("revenue"), answer_agent._currency_from_rows(rows))
+            answer += f" Lowest result by revenue: {name} ({value})."
     if financial_plan.get("financial_overview"):
         if sources:
             answer += "\n\nCalculated from PostgreSQL columns: " + "; ".join(
@@ -2270,7 +2741,26 @@ def answer_node(state: AgentState):
             ) + "."
         answer += "\nGross profit = revenue - COGS; net profit = gross profit - operating expenses."
         answer += "\nMissing measures are not treated as zero."
+    source_check = verification_status.get("source_financial_check") or {}
+    if source_check.get("status") == "skipped":
+        answer += "\nIndependent Python source verification was not completed: " + str(source_check.get("reason", "not available"))
+    treatment = financial_plan.get("financial_discount_treatment")
+    if treatment == "already_included":
+        answer += "\nDiscounts were already reflected in the stored revenue values; no second deduction was applied."
+    elif treatment == "deduct":
+        answer += "\nDiscounts were deducted using the validated discount field and unit."
     return {"answer": answer}
+
+
+def _timed_node(node_name, node_function):
+    """Log per-node latency without logging prompts, records or user data."""
+    def wrapped(state):
+        started = time.perf_counter()
+        try:
+            return node_function(state)
+        finally:
+            logger.info("Workflow stage %s completed in %.3fs", node_name, time.perf_counter() - started)
+    return wrapped
 
 
 def build_workflow():
@@ -2284,16 +2774,16 @@ def build_workflow():
     workflow.add_node("named_tables_data", named_tables_data_node)
     workflow.add_node("all_tables_wipe", all_tables_wipe_node)
     workflow.add_node("drop_tables", drop_tables_node)
-    workflow.add_node("schema", schema_node)
-    workflow.add_node("query", query_node)
+    workflow.add_node("schema", _timed_node("schema", schema_node))
+    workflow.add_node("query", _timed_node("query", query_node))
     workflow.add_node("clarification", clarification_node)
     workflow.add_node("unsupported_request", unsupported_request_node)
     workflow.add_node("conversational", conversational_node)
     workflow.add_node("business_chat", business_chat_node)
     workflow.add_node("schema_response", schema_response_node)
-    workflow.add_node("query_plan", query_plan_node)
-    workflow.add_node("sql", sql_node)
-    workflow.add_node("financial", financial_node)
+    workflow.add_node("query_plan", _timed_node("query_plan", query_plan_node))
+    workflow.add_node("sql", _timed_node("sql", sql_node))
+    workflow.add_node("financial", _timed_node("financial", financial_node))
     workflow.add_conditional_edges("financial", route_after_financial, {
         "unsupported": "unsupported_request", "clarification": "clarification",
         "validation": "validation", "query_plan": "query_plan"})
@@ -2303,15 +2793,15 @@ def build_workflow():
     workflow.add_node("write_complete", write_complete_node)
     workflow.add_node("write_cancelled", write_cancelled_node)
     workflow.add_node("validation", validation_node)
-    workflow.add_node("database", database_node)
+    workflow.add_node("database", _timed_node("database", database_node))
     workflow.add_node("permission", permission_node)
     workflow.add_node("read_approval", read_approval_node)
     workflow.add_node("read_cancelled", read_cancelled_node)
     workflow.add_node("sql_failed", sql_failed_node)
-    workflow.add_node("analytics", analytics_node)
-    workflow.add_node("verification", verification_node)
-    workflow.add_node("visualization", visualization_node)
-    workflow.add_node("answer", answer_node)
+    workflow.add_node("analytics", _timed_node("analytics", analytics_node))
+    workflow.add_node("verification", _timed_node("verification", verification_node))
+    workflow.add_node("visualization", _timed_node("visualization", visualization_node))
+    workflow.add_node("answer", _timed_node("answer", answer_node))
 
     workflow.set_entry_point("route")
 
@@ -2328,6 +2818,7 @@ def build_workflow():
             "all_tables_wipe": "all_tables_wipe",
             "drop_tables": "drop_tables",
             "insights": "insights",
+            "advice": "advice",
             "analyse_tables": "analyse_tables",
         }
     )
@@ -2340,6 +2831,8 @@ def build_workflow():
     workflow.add_edge("named_tables_data", END)
     workflow.add_edge("all_tables_wipe", END)
     workflow.add_edge("drop_tables", END)
+    workflow.add_node("advice", advice_node)
+    workflow.add_edge("advice", END)
     workflow.add_node("insights", insights_node)
     workflow.add_edge("insights", END)
     workflow.add_node("analyse_tables", analyse_tables_node)
@@ -2364,7 +2857,8 @@ def build_workflow():
             "unsupported": "unsupported_request",
             "schema_response": "schema_response",
             "business_chat": "business_chat",
-            "query_plan": "financial",
+            "financial": "financial",
+            "query_plan": "query_plan",
             "write_plan": "write_plan",
         },
     )
@@ -2461,8 +2955,4 @@ def build_workflow():
 
     workflow.add_edge("answer", END)
 
-    return workflow.compile(
-        checkpointer=MemorySaver(
-            serde=JsonPlusSerializer(pickle_fallback=True)
-        )
-    )
+    return workflow.compile(checkpointer=_get_checkpointer())

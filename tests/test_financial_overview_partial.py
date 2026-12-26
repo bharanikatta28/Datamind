@@ -2,7 +2,7 @@ from analytics_tools.semantic_finance import discover_financial_fields, plan_fin
 
 def company_schema():
     return {
-        "public.sales_data": {"columns": [
+        "public.reporting_view": {"columns": [
             {"name": "line_total", "type": "NUMERIC"},
             {"name": "line_cost", "type": "NUMERIC"},
             {"name": "gross_profit", "type": "NUMERIC"},
@@ -18,16 +18,20 @@ def company_schema():
         ]},
     }
 
-def test_reporting_sales_data_prevents_duplicate_order_item_aggregation():
+def test_duplicate_reporting_and_line_item_sources_require_confirmation():
     fields = discover_financial_fields(company_schema())
-    assert fields["revenue"]["selected"]["table"] == "public.sales_data"
-    assert fields["cogs"]["selected"]["table"] == "public.sales_data"
+    assert fields["revenue"]["selected"] is None
+    assert fields["revenue"]["needs_confirmation"]
+    assert fields["cogs"]["selected"] is None
+    assert fields["cogs"]["needs_confirmation"]
 
 def test_overview_returns_available_metrics_and_explicit_missing_fields():
     schema = company_schema()
     plan = plan_financial_query(
         "Analyze the overall business performance, including total revenue, expenses, gross profit and net profit.",
         schema,
+        confirmed={"revenue": "public.reporting_view.line_total", "cogs": "public.reporting_view.line_cost",
+                   "operating_expenses": "public.expenses.amount"},
     )
     assert "sql" in plan
     assert "total_revenue" in plan["sql"] and "total_operating_expenses" in plan["sql"]
@@ -38,7 +42,11 @@ def test_overview_returns_available_metrics_and_explicit_missing_fields():
 def test_missing_operating_expenses_does_not_block_revenue_and_gross_profit():
     schema = company_schema()
     del schema["public.expenses"]
-    plan = plan_financial_query("Analyze the overall business performance, including total revenue, expenses, gross profit and net profit.", schema)
+    plan = plan_financial_query(
+        "Analyze the overall business performance, including total revenue, expenses, gross profit and net profit.",
+        schema,
+        confirmed={"revenue": "public.reporting_view.line_total", "cogs": "public.reporting_view.line_cost"},
+    )
     assert "sql" in plan
     assert "total_revenue" in plan["sql"]
     assert "gross_profit" in plan["sql"]
@@ -55,3 +63,17 @@ def test_conversation_memory_keeps_more_than_500_rows(tmp_path):
     memory.save_result("thread", {"rows": rows, "columns": ["id"], "row_count": len(rows)})
     saved = memory.saved_results("thread")[0]
     assert len(saved["rows"]) == 750
+
+
+def test_single_metric_financial_sql_does_not_turn_null_measures_into_zero():
+    from analytics_tools.semantic_finance import build_financial_sql
+
+    schema = company_schema()
+    fields = discover_financial_fields(schema)
+    measures = {
+        "revenue": fields["revenue"]["selected"],
+        "cogs": fields["cogs"]["selected"],
+    }
+    sql = build_financial_sql(schema, measures, "gross_profit")
+    assert "COALESCE" not in sql.upper()
+    assert "revenue.v - cogs.v AS gross_profit" in sql

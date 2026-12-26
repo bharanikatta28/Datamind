@@ -22,6 +22,7 @@ from agents.permission_service import PermissionService
 from analytics_tools import insights
 from database.executor import read_only_engine
 from database.schema_discovery import discover_schema, refresh_schema
+from agents.validation_agent import SQLValidationAgent
 
 router = APIRouter(prefix="/advanced", tags=["advanced-intelligence"])
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -39,22 +40,13 @@ def _safe_table_column(schema, table_name, column_name):
     return target
 
 
-def _validated_select(sql):
-    statements = sqlglot.parse(sql, read="postgres")
-    if len(statements) != 1 or statements[0] is None:
-        raise ValueError("Provide exactly one SQL statement.")
-    tree = statements[0]
-    if not isinstance(tree, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
-        raise ValueError("Only read-only SELECT statements are supported.")
-    forbidden = tuple(getattr(exp, name) for name in
-                      ("Insert", "Update", "Delete", "Drop", "Create", "Alter"))
-    if any(tree.find(kind) for kind in forbidden):
-        raise ValueError("Data-changing SQL is not allowed.")
-    into_node = getattr(exp, "Into", None)
-    lock_node = getattr(exp, "Lock", None)
-    if (into_node and tree.find(into_node)) or (lock_node and tree.find(lock_node)):
-        raise ValueError("SELECT INTO and locking queries are not allowed.")
-    return tree
+def _validated_select(sql, schema=None):
+    """Use the same strict AST/schema validator as the normal chat workflow."""
+    visible_schema = schema if schema is not None else _schema()
+    validated = SQLValidationAgent().run(sql, visible_schema)
+    if not validated.get("valid") or not validated.get("sql"):
+        raise ValueError("The SQL query is not permitted.")
+    return sqlglot.parse_one(validated["sql"], read="postgres")
 
 
 def _period_values(schema, table_name, date_column, amount_column, period="monthly"):
@@ -192,8 +184,20 @@ def save_schema_snapshot():
     payload = {"captured_at": datetime.now(timezone.utc).isoformat(), "schema": schema}
     SNAPSHOT_FILE.parent.mkdir(parents=True, exist_ok=True)
     temporary = SNAPSHOT_FILE.with_suffix(".tmp")
-    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    old_umask = __import__("os").umask(0o077)
+    try:
+        temporary.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    finally:
+        __import__("os").umask(old_umask)
+    try:
+        __import__("os").chmod(temporary, 0o600)
+    except OSError:
+        pass
     temporary.replace(SNAPSHOT_FILE)
+    try:
+        __import__("os").chmod(SNAPSHOT_FILE, 0o600)
+    except OSError:
+        pass
     return {"saved": True, "tables": len(schema), "captured_at": payload["captured_at"]}
 
 
@@ -231,9 +235,10 @@ def query_plan(sql: str):
     if len(sql) > 12000:
         raise HTTPException(status_code=422, detail="SQL is too long.")
     try:
-        tree = _validated_select(sql)
+        schema = _schema()
+        tree = _validated_select(sql, schema)
         safe_sql = tree.sql(dialect="postgres")
-        permission = PermissionService().validate_read(safe_sql, _schema())
+        permission = PermissionService().validate_read(safe_sql, schema)
         if not permission.get("allowed"):
             raise ValueError(permission.get("reason") or "Query is not permitted.")
         with read_only_engine.connect() as conn:
@@ -247,15 +252,16 @@ def query_plan(sql: str):
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Could not explain this query: {exc}") from exc
+        raise HTTPException(status_code=422, detail="Could not explain this query. Check the SQL and database permissions.") from exc
 
 
 @router.get("/lineage")
 def query_lineage(sql: str):
     """Extract source tables and referenced columns from a read-only SQL statement."""
     try:
-        tree = _validated_select(sql)
-        permission = PermissionService().validate_read(tree.sql(dialect="postgres"), _schema())
+        schema = _schema()
+        tree = _validated_select(sql, schema)
+        permission = PermissionService().validate_read(tree.sql(dialect="postgres"), schema)
         if not permission.get("allowed"):
             raise ValueError(permission.get("reason") or "Query is not permitted.")
         ctes = {cte.alias_or_name for cte in tree.find_all(exp.CTE)}

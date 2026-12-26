@@ -1,5 +1,5 @@
 """Local business insights. No LLM calls: results never leave the app."""
-from analytics_tools.semantic_finance import UNIT_COST, is_outgoing
+from analytics_tools.semantic_finance import is_outgoing
 import logging
 from datetime import date, timedelta
 from io import BytesIO
@@ -292,55 +292,92 @@ def excel_report(history: list, predicted: list, quality: dict, label: str = "th
 
 
 def sales_summary(engine, schema: dict, name: str, amount_column: str, group_column: str, top: int = 10) -> dict:
-    """Totals per product, region, salesperson etc. Aggregated inside the database."""
+    """Totals per product, region, salesperson etc., excluding incomplete groups."""
     t = _table(schema, name)
     if amount_column not in t.c or group_column not in t.c:
         raise ValueError("Unknown or restricted column")
     amount, group = t.c[amount_column], t.c[group_column]
-    total_of = func.coalesce(func.sum(amount), 0)
-    query = select(group, total_of).select_from(t).group_by(group)
+    total_of = func.sum(amount)
+    query = (select(group, total_of).select_from(t).group_by(group)
+             .having(func.count(amount) == func.count()))
     with engine.connect() as conn:
-        total, count = conn.execute(select(total_of, func.count(amount))).one()
+        total_rows, count, total = conn.execute(
+            select(func.count(), func.count(amount), total_of).select_from(t)
+        ).one()
         best = conn.execute(query.order_by(total_of.desc()).limit(top)).all()
         worst = conn.execute(query.order_by(total_of.asc()).limit(top)).all()
-    return {"total_sales": float(total), "sales_rows": count,
-            "average_per_row": round(float(total) / count, 2) if count else None,
-            "best": [(str(k), float(v)) for k, v in best],
-            "worst": [(str(k), float(v)) for k, v in worst]}
+    complete_total = float(total) if total_rows == count and total is not None else None
+    return {
+        "total_sales": complete_total,
+        "sales_rows": int(count or 0),
+        "source_rows": int(total_rows or 0),
+        "incomplete_rows": int((total_rows or 0) - (count or 0)),
+        "average_per_row": round(complete_total / count, 2) if complete_total is not None and count else None,
+        "best": [(str(k), float(v)) for k, v in best if v is not None],
+        "worst": [(str(k), float(v)) for k, v in worst if v is not None],
+    }
 
 
 def finance_summary(engine, schema: dict, name: str, revenue: str, cost: str = None,
                     expense: str = None, tax: str = None) -> dict:
-    """Gross profit needs cost of goods; net profit also needs expenses and tax."""
+    """Calculate profit only when each required measure is complete for all source rows.
+
+    NULLs are not converted to zero. Net profit follows DataMind's documented
+    formula: revenue - COGS - operating expenses. Tax remains a separate measure.
+    """
     t = _table(schema, name)
     if is_outgoing(name):
         raise ValueError(f"{name} records money going out and cannot be used as revenue.")
-    if cost and cost.casefold() in UNIT_COST:
-        raise ValueError(f"{cost} is a per-unit cost. Choose a total cost column.")
+    if cost:
+        cost_tokens = set(re.findall(r"[a-z0-9]+", cost.casefold()))
+        if "unit" in cost_tokens or {"per", "unit"}.issubset(cost_tokens):
+            raise ValueError(f"{cost} appears to be a per-unit measure. Choose an extended/total cost column.")
     chosen = {"revenue": revenue, "cost_of_goods": cost, "operating_expenses": expense, "tax": tax}
     chosen = {key: col for key, col in chosen.items() if col}
     if any(col not in t.c for col in chosen.values()):
         raise ValueError("Unknown or restricted column")
-    query = select(*[func.coalesce(func.sum(t.c[col]), 0) for col in chosen.values()]).select_from(t)
+
     with engine.connect() as conn:
-        result = {key: float(v) for key, v in zip(chosen, conn.execute(query).one())}
-    income = result["revenue"]
+        total_rows = int(conn.scalar(select(func.count()).select_from(t)) or 0)
+        result = {}
+        missing_values = {}
+        for key, col in chosen.items():
+            row_count, non_null_count, total = conn.execute(
+                select(func.count(), func.count(t.c[col]), func.sum(t.c[col])).select_from(t)
+            ).one()
+            row_count, non_null_count = int(row_count or 0), int(non_null_count or 0)
+            if row_count == non_null_count and total is not None:
+                result[key] = float(total)
+            else:
+                result[key] = None
+                missing_values[key] = max(0, row_count - non_null_count)
+
+    income = result.get("revenue")
 
     def margin(profit):
-        return round(profit / income * 100, 2) if income else None
+        return round(profit / income * 100, 2) if income not in (None, 0) else None
 
-    missing = []
-    if cost:
+    not_calculated = []
+    if cost and income is not None and result.get("cost_of_goods") is not None:
         result["gross_profit"] = income - result["cost_of_goods"]
         result["gross_margin_percent"] = margin(result["gross_profit"])
     else:
-        missing.append("cost of goods (needed for gross profit)")
-    if cost and expense and tax:
-        result["net_profit"] = result["gross_profit"] - result["operating_expenses"] - result["tax"]
+        not_calculated.append("gross profit: requires complete revenue and COGS values")
+    if cost and expense and all(result.get(key) is not None for key in
+                                ("revenue", "cost_of_goods", "operating_expenses")):
+        result["net_profit"] = result["revenue"] - result["cost_of_goods"] - result["operating_expenses"]
         result["net_margin_percent"] = margin(result["net_profit"])
     else:
-        missing.append("cost, expense and tax columns (all needed for net profit)")
-    result["not_calculated"] = missing
+        not_calculated.append("net profit: requires complete revenue, COGS and operating-expense values")
+    if missing_values:
+        result["warnings"] = [
+            f"{count:,} of {total_rows:,} source rows have missing {role.replace('_', ' ')} values; "
+            "affected financial metrics are unavailable."
+            for role, count in missing_values.items()
+        ]
+    result["missing_values"] = missing_values
+    result["source_rows"] = total_rows
+    result["not_calculated"] = not_calculated
     return result
 
 

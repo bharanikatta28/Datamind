@@ -13,7 +13,19 @@ from database.schema_embeddings import find_relevant_schema, invalidate_schema_i
 
 _SCHEMA_CACHE = {"expires_at": 0, "schema": {}}
 SCHEMA_CACHE_TTL_SECONDS = int(os.getenv("SCHEMA_CACHE_TTL_SECONDS", "300"))
-_EXCLUDED_SCHEMAS = {"information_schema", "pg_catalog", "pg_toast", "datamind_auth"}
+_EXCLUDED_SCHEMAS = {"information_schema", "pg_catalog", "pg_toast", "datamind_auth", "datamind_internal"}
+
+
+def _excluded_schemas():
+    excluded = set(_EXCLUDED_SCHEMAS)
+    checkpoint_schema = os.getenv("DATAMIND_CHECKPOINT_SCHEMA", "datamind_internal").strip()
+    if checkpoint_schema:
+        excluded.add(checkpoint_schema)
+    excluded.update(
+        value.strip() for value in os.getenv("DATAMIND_EXCLUDED_SCHEMAS", "").split(",")
+        if value.strip()
+    )
+    return sorted(excluded)
 
 
 def invalidate_schema_cache():
@@ -28,71 +40,101 @@ def refresh_schema():
 
 
 def _discover_postgres(connection):
-    # pg_class/pg_namespace covers tables and views without relying on an
-    # information_schema visibility quirk or a guessed application table.
-    relations = connection.execute(text("""
+    """Batch PostgreSQL catalog reads instead of querying once per table.
+
+    The catalog is read in four bounded statements: relations, columns,
+    primary keys and foreign keys. This keeps discovery dynamic across schemas
+    while avoiding the previous 1 + 3N round trips for N tables.
+    """
+    excluded = _excluded_schemas()
+    placeholders = ", ".join(f":excluded_{index}" for index in range(len(excluded)))
+    params = {f"excluded_{index}": name for index, name in enumerate(excluded)}
+    relations = connection.execute(text(f"""
         SELECT n.nspname AS schema_name, c.relname AS relation_name,
-               c.relkind AS relation_kind
+               c.oid AS relation_oid, c.relkind AS relation_kind
         FROM pg_catalog.pg_class AS c
         JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
-          AND n.nspname NOT IN ('information_schema', 'pg_catalog', 'pg_toast', 'datamind_auth')
+          AND n.nspname NOT IN ({placeholders})
         ORDER BY n.nspname, c.relname
-    """)).mappings().all()
+    """), params).mappings().all()
+    if not relations:
+        return {}
+
+    columns = connection.execute(text(f"""
+        SELECT n.nspname AS schema_name, c.relname AS relation_name,
+               a.attname AS name,
+               pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+               NOT a.attnotnull AS nullable, a.attnum AS ordinal_position
+        FROM pg_catalog.pg_attribute AS a
+        JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+          AND n.nspname NOT IN ({placeholders})
+          AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY n.nspname, c.relname, a.attnum
+    """), params).mappings().all()
+
+    primary_keys = connection.execute(text(f"""
+        SELECT n.nspname AS schema_name, tbl.relname AS relation_name,
+               array_agg(att.attname ORDER BY key_col.ordinality) AS columns
+        FROM pg_catalog.pg_constraint AS con
+        JOIN pg_catalog.pg_class AS tbl ON tbl.oid = con.conrelid
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = tbl.relnamespace
+        CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS key_col(attnum, ordinality)
+        JOIN pg_catalog.pg_attribute AS att
+          ON att.attrelid = tbl.oid AND att.attnum = key_col.attnum
+        WHERE con.contype = 'p' AND n.nspname NOT IN ({placeholders})
+        GROUP BY n.nspname, tbl.relname
+    """), params).mappings().all()
+
+    foreign_keys = connection.execute(text(f"""
+        SELECT ns.nspname AS schema_name, tbl.relname AS relation_name,
+               array_agg(src.attname ORDER BY src_key.ordinality) AS columns,
+               ref_ns.nspname AS referred_schema, ref.relname AS referred_table,
+               array_agg(dst.attname ORDER BY src_key.ordinality) AS referred_columns
+        FROM pg_catalog.pg_constraint con
+        JOIN pg_catalog.pg_class tbl ON tbl.oid = con.conrelid
+        JOIN pg_catalog.pg_namespace ns ON ns.oid = tbl.relnamespace
+        JOIN pg_catalog.pg_class ref ON ref.oid = con.confrelid
+        JOIN pg_catalog.pg_namespace ref_ns ON ref_ns.oid = ref.relnamespace
+        CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY src_key(attnum, ordinality)
+        JOIN LATERAL unnest(con.confkey) WITH ORDINALITY dst_key(attnum, ordinality)
+          ON dst_key.ordinality = src_key.ordinality
+        JOIN pg_catalog.pg_attribute src ON src.attrelid = tbl.oid AND src.attnum = src_key.attnum
+        JOIN pg_catalog.pg_attribute dst ON dst.attrelid = ref.oid AND dst.attnum = dst_key.attnum
+        WHERE con.contype = 'f' AND ns.nspname NOT IN ({placeholders})
+        GROUP BY ns.nspname, tbl.relname, ref_ns.nspname, ref.relname, con.oid
+        ORDER BY ns.nspname, tbl.relname, ref_ns.nspname, ref.relname
+    """), params).mappings().all()
+
     discovered = {}
     for relation in relations:
-        schema_name, relation_name = relation["schema_name"], relation["relation_name"]
-        columns = connection.execute(text("""
-            SELECT a.attname AS name,
-                   pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
-                   NOT a.attnotnull AS nullable,
-                   a.attnum AS ordinal_position
-            FROM pg_catalog.pg_attribute AS a
-            JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
-            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-            WHERE n.nspname = :schema_name AND c.relname = :relation_name
-              AND a.attnum > 0 AND NOT a.attisdropped
-            ORDER BY a.attnum
-        """), {"schema_name": schema_name, "relation_name": relation_name}).mappings().all()
-        keys = connection.execute(text("""
-            SELECT array_agg(a.attname ORDER BY u.ordinality) AS columns
-            FROM pg_catalog.pg_constraint AS con
-            CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(attnum, ordinality)
-            JOIN pg_catalog.pg_attribute AS a ON a.attrelid = con.conrelid AND a.attnum = u.attnum
-            JOIN pg_catalog.pg_class AS c ON c.oid = con.conrelid
-            JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-            WHERE con.contype = 'p' AND n.nspname = :schema_name AND c.relname = :relation_name
-            GROUP BY con.oid
-        """), {"schema_name": schema_name, "relation_name": relation_name}).scalar()
-        foreign_keys = connection.execute(text("""
-            SELECT array_agg(src.attname ORDER BY src_key.ordinality) AS columns,
-                   ref_ns.nspname AS referred_schema, ref.relname AS referred_table,
-                   array_agg(dst.attname ORDER BY src_key.ordinality) AS referred_columns
-            FROM pg_catalog.pg_constraint con
-            JOIN pg_catalog.pg_class tbl ON tbl.oid = con.conrelid
-            JOIN pg_catalog.pg_namespace ns ON ns.oid = tbl.relnamespace
-            JOIN pg_catalog.pg_class ref ON ref.oid = con.confrelid
-            JOIN pg_catalog.pg_namespace ref_ns ON ref_ns.oid = ref.relnamespace
-            CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY src_key(attnum, ordinality)
-            JOIN LATERAL unnest(con.confkey) WITH ORDINALITY dst_key(attnum, ordinality)
-              ON dst_key.ordinality = src_key.ordinality
-            JOIN pg_catalog.pg_attribute src ON src.attrelid = tbl.oid AND src.attnum = src_key.attnum
-            JOIN pg_catalog.pg_attribute dst ON dst.attrelid = ref.oid AND dst.attnum = dst_key.attnum
-            WHERE con.contype = 'f' AND ns.nspname = :schema_name AND tbl.relname = :relation_name
-            GROUP BY con.oid, ref_ns.nspname, ref.relname
-        """), {"schema_name": schema_name, "relation_name": relation_name}).mappings().all()
-        name = f"{schema_name}.{relation_name}"
+        name = f"{relation['schema_name']}.{relation['relation_name']}"
         discovered[name] = {
-            "columns": [{"name": c["name"], "type": c["data_type"],
-                         "nullable": c["nullable"]} for c in columns],
-            "primary_keys": list(keys or []),
-            "foreign_keys": [{"columns": list(fk["columns"] or []),
-                              "references": f"{fk['referred_schema']}.{fk['referred_table']}",
-                              "referred_columns": list(fk["referred_columns"] or [])}
-                             for fk in foreign_keys],
+            "columns": [], "primary_keys": [], "foreign_keys": [],
             "object_type": {"r": "table", "p": "partitioned_table", "v": "view",
                             "m": "materialized_view", "f": "foreign_table"}[relation["relation_kind"]],
         }
+    for column in columns:
+        name = f"{column['schema_name']}.{column['relation_name']}"
+        if name in discovered:
+            discovered[name]["columns"].append({
+                "name": column["name"], "type": column["data_type"],
+                "nullable": column["nullable"],
+            })
+    for key in primary_keys:
+        name = f"{key['schema_name']}.{key['relation_name']}"
+        if name in discovered:
+            discovered[name]["primary_keys"] = list(key["columns"] or [])
+    for key in foreign_keys:
+        name = f"{key['schema_name']}.{key['relation_name']}"
+        if name in discovered:
+            discovered[name]["foreign_keys"].append({
+                "columns": list(key["columns"] or []),
+                "references": f"{key['referred_schema']}.{key['referred_table']}",
+                "referred_columns": list(key["referred_columns"] or []),
+            })
     return discovered
 
 
@@ -102,7 +144,11 @@ def discover_schema(force_refresh=False):
         return _SCHEMA_CACHE["schema"]
     if engine.dialect.name == "postgresql":
         with engine.connect() as connection:
+            connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+            connection.exec_driver_sql("SET LOCAL statement_timeout = '8s'")
             database_schema = _discover_postgres(connection)
+            from database.relationships import infer_value_verified_relationships
+            database_schema = infer_value_verified_relationships(database_schema, connection)
     else:
         inspector = inspect(engine)
         database_schema = {}
@@ -126,6 +172,9 @@ def discover_schema(force_refresh=False):
                     "columns": [{"name": c["name"], "type": str(c["type"]), "nullable": c["nullable"]} for c in columns],
                     "primary_keys": [], "foreign_keys": [], "object_type": "view",
                 }
+        with engine.connect() as connection:
+            from database.relationships import infer_value_verified_relationships
+            database_schema = infer_value_verified_relationships(database_schema, connection)
     _SCHEMA_CACHE["schema"] = database_schema
     _SCHEMA_CACHE["expires_at"] = now + SCHEMA_CACHE_TTL_SECONDS
     return database_schema

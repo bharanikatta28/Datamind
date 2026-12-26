@@ -18,3 +18,20 @@ output/
 # Runtime application preferences (contains operational settings)
 datamind_runtime_settings.json
 datamind_runtime_settings.json.tmp
+
+# LangGraph durable local checkpoint store
+database/datamind_checkpoints.sqlite3*
+
+# credentials, certificates, and local runtime artifacts
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-wal
+*.db-shm
+*.log
+logs/
+
+# Runtime audit and structured logs
+*.jsonl

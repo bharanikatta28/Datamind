@@ -3,19 +3,13 @@ so the existing workflow handles it as before."""
 import re
 
 from analytics_tools import analysis, insights
-from analytics_tools.semantic_finance import is_outgoing
+from analytics_tools.semantic_finance import is_outgoing, discover_financial_fields
 
-REVENUE = ("total_amount", "sales_amount", "revenue", "order_total", "total_sales", "line_total")
-COST = ("cost_amount", "total_cost", "cost_of_goods", "cogs", "line_cost")
-
-
-def _numeric(c):
-    return any(k in c["type"].upper() for k in ("INT", "NUMERIC", "DECIMAL", "FLOAT", "DOUBLE", "REAL", "MONEY"))
-
-
-def _one(details, names):
-    found = [c["name"] for c in details["columns"] if c["name"].lower() in names and _numeric(c)]
-    return found[0] if len(found) == 1 else None
+def _financial_column(fields, role, table):
+    """Use the shared semantic schema discovery; do not hardcode column names."""
+    candidates = [item for item in fields.get(role, {}).get("candidates", [])
+                  if item.get("table") == table]
+    return candidates[0]["column"] if len(candidates) == 1 else None
 
 
 def match(question: str, schema: dict):
@@ -34,8 +28,10 @@ def match(question: str, schema: dict):
     wanted = asked.get(re.sub(r"^(?:show|give)(?: me)? ", "", q))
 
     options = []
+    financial_fields = discover_financial_fields(schema)
     for name, details in schema.items():
-        revenue = None if is_outgoing(name) else _one(details, REVENUE)
+        revenue = None if is_outgoing(name) else _financial_column(financial_fields, "revenue", name)
+        cost = None if is_outgoing(name) else _financial_column(financial_fields, "cogs", name)
         columns = {c["name"].lower(): c for c in details["columns"]}
 
         def pick(*names):
@@ -84,8 +80,8 @@ def match(question: str, schema: dict):
             dates = [c["name"] for c in details["columns"] if re.match("DATE|TIMESTAMP", c["type"].upper())]
             if len(dates) == 1:
                 options.append(("forecast", (name, dates[0], revenue)))
-        elif profit and revenue and _one(details, COST):
-            options.append(("profit", (name, revenue, _one(details, COST))))
+        elif profit and revenue and cost:
+            options.append(("profit", (name, revenue, cost)))
     return options[0] if len(options) == 1 else None
 
 
@@ -115,13 +111,19 @@ def answer(engine, schema: dict, found) -> str:
         if kind == "sales":
             data = insights.sales_summary(engine, schema, *args)
             lines = [f"{key}: {value:,.2f}" for key, value in data["best"]]
-            return (f"Total {args[1]} in {name} (all dates): {data['total_sales']:,.2f}\n"
-                    f"Top by {args[2]}:\n" + "\n".join(lines))
+            total = (f"{data['total_sales']:,.2f}" if data["total_sales"] is not None
+                     else "unavailable because one or more sales amounts are missing")
+            return (f"Total {args[1]} in {name} (all dates): {total}\n"
+                    f"Top by {args[2]} (complete groups only):\n" + "\n".join(lines))
         if kind == "profit":
             data = insights.finance_summary(engine, schema, *args)
-            margin = data["gross_margin_percent"]
+            margin = data.get("gross_margin_percent")
+            profit = data.get("gross_profit")
+            if profit is None:
+                detail = " ".join(data.get("warnings", []))
+                return "Gross profit is unavailable because complete revenue and COGS values are required. " + detail
             return (f"Gross profit from {name} (all dates, {args[1]} minus {args[2]}): "
-                    f"{data['gross_profit']:,.2f}" + (f", margin {margin}%" if margin is not None else ""))
+                    f"{profit:,.2f}" + (f", margin {margin}%" if margin is not None else ""))
         if kind == "forecast":
             history = insights.monthly_totals(engine, schema, *args)
             lines = [f"{month}: {value:,.2f}" for month, value in insights.forecast(history)]

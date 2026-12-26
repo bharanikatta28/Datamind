@@ -5,6 +5,7 @@ Pure Python, no database and no LLM. It only reads numbers the report already ho
 nothing leaves the app. The wording is rule-based and hedged: it describes what the
 numbers show and what to check, never why something happened."""
 from datetime import date, timedelta
+import math
 from statistics import linear_regression, mean, pstdev
 
 PRIORITY_ORDER = {"high": 0, "medium": 1, "low": 2}
@@ -171,6 +172,19 @@ def summarize(history: list, predicted: list, quality: dict, label: str = "the t
     elif change is not None and change > 10:
         recommendations.append(("medium", f"The latest {noun} rose {change:.0f}%. Check stock, staffing and "
                                           "cash flow can cover that level."))
+    yoy_latest, yoy_before, yoy_change = year_over_year(history, period)
+    if yoy_change is not None:
+        observations.append(
+            f"{yoy_latest} is {abs(yoy_change):.1f}% "
+            f"{'above' if yoy_change >= 0 else 'below'} {yoy_before}, "
+            f"the same {noun} a year earlier."
+        )
+    for key, actual, expected in anomalies(history, period):
+        observations.append(
+            f"Unusual {noun}: {key}; observed {actual:,.2f} against a straight-line "
+            f"trend estimate of {expected:,.2f}. Verify the source records."
+        )
+
     recommendations = sorted(recommendations, key=lambda item: PRIORITY_ORDER[item[0]])
     return {"highlights": highlights, "trends": trends, "observations": observations, "risks": risks,
             "kpis": {"Total": round(total, 2), "Average per period": round(average, 2),
@@ -178,3 +192,109 @@ def summarize(history: list, predicted: list, quality: dict, label: str = "the t
                      "Latest period value": round(values[-1], 2) if values else 0,
                      "Source rows": rows},
             "recommendations": [{"priority": p, "text": t} for p, t in recommendations]}
+
+
+_MAX_GAP_PERIODS = 10_000
+
+
+def _advance_period(key: str, period: str) -> str:
+    if period == "daily":
+        return str(date.fromisoformat(key) + timedelta(days=1))
+    if period == "weekly":
+        return str(date.fromisoformat(key) + timedelta(days=7))
+    if period == "monthly":
+        year, month = map(int, key.split("-"))
+        return f"{year + month // 12}-{month % 12 + 1:02d}"
+    if period == "quarterly":
+        year, quarter = map(int, key.split("-Q"))
+        if quarter not in (1, 2, 3, 4):
+            raise ValueError("Quarter labels must be Q1 through Q4.")
+        return f"{year + quarter // 4}-Q{quarter % 4 + 1}"
+    if period in ("annual", "yearly"):
+        return str(int(key) + 1)
+    raise ValueError("period must be daily, weekly, monthly, quarterly, or annual")
+
+
+def fill_gaps(history: list, period: str = "monthly", max_periods: int = _MAX_GAP_PERIODS) -> list:
+    """Fill missing, already-aggregated periods with zero; reject excessive ranges."""
+    if not history:
+        return []
+    if max_periods <= 0:
+        raise ValueError("max_periods must be positive")
+    period = "annual" if period == "yearly" else period
+    if period not in {"daily", "weekly", "monthly", "quarterly", "annual"}:
+        raise ValueError("period must be daily, weekly, monthly, quarterly, or annual")
+
+    ordered = sorted((str(key), float(value)) for key, value in history)
+    values = {key: value for key, value in ordered}
+    current, end = ordered[0][0], ordered[-1][0]
+    result = []
+    while True:
+        if len(result) >= max_periods:
+            raise ValueError(f"too many periods (limit {max_periods:,})")
+        result.append((current, values.get(current, 0.0)))
+        if current == end:
+            break
+        next_key = _advance_period(current, period)
+        if next_key <= current or next_key > end:
+            raise ValueError("history contains period labels that are not aligned or ordered")
+        current = next_key
+    return result
+
+
+def anomalies(history: list, period: str = "monthly") -> list:
+    """Flag large deviations from a straight-line trend using a robust residual threshold."""
+    if len(history) < 6:
+        return []
+    values = [float(value) for _, value in history]
+    if any(not math.isfinite(value) for value in values):
+        return []
+    slope, intercept = linear_regression(range(len(values)), values)
+    residuals = [value - (intercept + slope * index) for index, value in enumerate(values)]
+    residual_center = sorted(residuals)[len(residuals) // 2] if len(residuals) % 2 else (
+        sorted(residuals)[len(residuals) // 2 - 1] + sorted(residuals)[len(residuals) // 2]
+    ) / 2
+    deviations = sorted(abs(value - residual_center) for value in residuals)
+    mad = deviations[len(deviations) // 2] if len(deviations) % 2 else (
+        deviations[len(deviations) // 2 - 1] + deviations[len(deviations) // 2]
+    ) / 2
+    value_median = sorted(values)[len(values) // 2] if len(values) % 2 else (
+        sorted(values)[len(values) // 2 - 1] + sorted(values)[len(values) // 2]
+    ) / 2
+    threshold = max(3 * 1.4826 * mad, abs(value_median) * 0.05, 1e-9)
+    found = []
+    for index, ((key, actual), residual) in enumerate(zip(history, residuals)):
+        if abs(residual - residual_center) > threshold:
+            found.append((str(key), float(actual), float(intercept + slope * index)))
+    return found
+
+
+def year_over_year(history: list, period: str = "monthly"):
+    """Compare the latest period with the same period one year earlier.
+
+    The history must be consecutive and ordered. Use ``fill_gaps`` first when
+    the source period series contains missing intervals.
+    """
+    lag = {"daily": 365, "weekly": 52, "monthly": 12,
+           "quarterly": 4, "annual": 1, "yearly": 1}.get(period)
+    if not lag or len(history) <= lag:
+        return (str(history[-1][0]), None, None) if history else ("N/A", None, None)
+    latest_key, latest_value = history[-1]
+    before_key, before_value = history[-1 - lag]
+    change = _change(float(latest_value), float(before_value))
+    return str(latest_key), str(before_key), change
+
+
+def forecast_error(history: list):
+    """Return rolling one-step mean absolute percentage error when enough history exists."""
+    if len(history) < 6:
+        return None
+    errors = []
+    values = [float(value) for _, value in history]
+    for index in range(3, len(values)):
+        slope, intercept = linear_regression(range(index), values[:index])
+        prediction = intercept + slope * index
+        actual = values[index]
+        if actual:
+            errors.append(abs(actual - prediction) / abs(actual) * 100)
+    return round(sum(errors) / len(errors), 2) if errors else None
