@@ -394,9 +394,18 @@ def _configured_revenue(schema):
     return _candidate(tables[0], numeric[column.casefold()], multiply=multiply, score=10)
 
 
-_NOT_REVENUE = {"salary", "salaries", "wage", "wages", "cost", "cogs", "expense", "expenses", "budget", "payroll",
-                "tax", "vat", "gst", "discount", "refund", "refunds", "payable", "payables", "balance",
-                "score", "rating", "profit", "margin", "weight", "latitude", "longitude", "phone", "zip"}
+_NOT_REVENUE = {"salary", "salaries", "wage", "wages", "tax", "vat", "gst", "discount", "refund", "refunds",
+                "score", "rating", "weight", "latitude", "longitude", "phone", "zip"}
+# Money, but usually not revenue: still offered, after the likelier columns.
+_UNLIKELY_REVENUE = {"cost", "cogs", "expense", "expenses", "budget", "payroll", "payable", "payables",
+                     "balance", "profit"}
+
+
+def _suggestion_note(candidates):
+    if not any(item.get("suggested") for item in candidates):
+        return ""
+    return (". These are guesses, likeliest first. Pick the one that records sales money; "
+            "profit and cost columns are not revenue.")
 
 
 def _suggest_revenue(schema, profiles):
@@ -417,12 +426,12 @@ def _suggest_revenue(schema, profiles):
                     or p.get("negative_ratio", 0) > 0.5 or p.get("zero_ratio", 0) > 0.9):
                 continue
             multiply = None
-            if "price" in tokens and not tokens & {"total", "amount", "line"}:
-                if not quantities:
-                    continue
+            if "price" in tokens and not tokens & {"total", "amount", "line"} and quantities:
                 multiply = (table, quantities[0])
             score = (3 * dated + bool(meta.get("foreign_keys")) + bool(p.get("fractional_ratio"))
-                     + (p.get("distinct_ratio", 0) > 0.5))
+                     + (p.get("distinct_ratio", 0) > 0.5)
+                     + 3 * bool(tokens & {"total", "amount", "net", "value"})
+                     - 10 * bool(tokens & _UNLIKELY_REVENUE))
             ranked.append((score, _candidate(table, name, multiply=multiply, score=3, suggested=True)))
     ranked.sort(key=lambda entry: entry[0], reverse=True)
     return [candidate for _, candidate in ranked[:5]]
@@ -1996,7 +2005,8 @@ def plan_financial_query(question: str, schema: dict, confirmed: dict | None = N
             if fields[role]["needs_confirmation"]:
                 return {"role": role, "options": [c["label"] for c in fields[role]["candidates"]],
                         "clarify": f"Which of these is your {role.replace('_', ' ')}? Reply with one: "
-                                   + "; ".join(c["label"] for c in fields[role]["candidates"])}
+                                   + "; ".join(c["label"] for c in fields[role]["candidates"])
+                                   + _suggestion_note(fields[role]["candidates"])}
         measures = {role: fields[role]["selected"] for role in time_needed}
         revenue_measure = measures.get("revenue")
         discount_choice = (confirmed or {}).get("discount_treatment")
@@ -2079,7 +2089,8 @@ def plan_financial_query(question: str, schema: dict, confirmed: dict | None = N
         if fields[role]["needs_confirmation"]:
             options = [c["label"] for c in fields[role]["candidates"]]
             return {"role": role, "options": options,
-                    "clarify": f"Which of these is your {label}? Reply with one: " + "; ".join(options)}
+                    "clarify": f"Which of these is your {label}? Reply with one: " + "; ".join(options)
+                    + _suggestion_note(fields[role]["candidates"])}
     revenue_candidate = fields.get("revenue", {}).get("selected")
     discount_choice = (confirmed or {}).get("discount_treatment")
     if "revenue" in needed and revenue_candidate and revenue_candidate.get("discount_treatment") == "unverified":
