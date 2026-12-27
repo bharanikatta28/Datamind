@@ -24,7 +24,8 @@ from pydantic import BaseModel, Field
 from langgraph.types import Command
 from agents.follow_up_agent import answer_to_clarification, standalone_question
 from config import llm
-from orchestration.workflow import _confirmed_answer, is_greeting
+from orchestration.workflow import (_confirmed_answer, _visible_schema_or_empty, is_all_tables_data_question,
+                                    is_greeting, named_tables_data_request)
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -1294,7 +1295,10 @@ def ask_question(request: QuestionRequest, http: Request = None):
             pending = thread_state.get("financial_pending_confirmation") or {}
             picked = "financial_confirmed" in _confirmed_answer(
                 {"question": question, "financial_pending": pending})
-            if not picked:
+            # "show all data" and "show the X table" are complete as typed.
+            complete = is_all_tables_data_question(question) or named_tables_data_request(
+                question, _visible_schema_or_empty)
+            if not picked and not complete:
                 resolved = _follow_up_question(question, thread_turns)
                 if resolved == question:
                     resolved = answer_to_clarification(question, thread_turns)

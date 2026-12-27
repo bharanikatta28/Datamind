@@ -569,7 +569,7 @@ def analyse_tables_node(state: AgentState):
         ).get("allowed"):
             continue
         try:
-            result = database_agent.run(sql)
+            result = database_agent.run(sql, limit=ANALYSIS_ROW_LIMIT)
         except Exception as error:
             logger.exception("Could not read table %s for analysis", name)
             return reply(f"I couldn't read {name}: "
@@ -1002,7 +1002,7 @@ def _tables_data_response(state: AgentState, only_tables=None):
     truncated_tables = []
     for table_name, sql, count_sql in queries:
         try:
-            result = database_agent.run(sql)
+            result = database_agent.run(sql, limit=row_limit)
             rows = result.get("rows", [])
             columns = result.get("columns", [])
             total = len(rows)

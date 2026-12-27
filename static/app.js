@@ -1202,17 +1202,6 @@ function addResultCard(content, payload, record = true) {
     card.appendChild(chartNote);
   }
 
-  if (payload.sql) {
-    const details = document.createElement("details");
-    details.className = "query-details";
-    const summary = document.createElement("summary");
-    summary.textContent = "View generated SQL";
-    const query = document.createElement("pre");
-    query.textContent = payload.sql;
-    details.append(summary, query);
-    card.appendChild(details);
-  }
-
   if (payload.sql || payload.rows?.length || Object.keys(payload.metrics || {}).length) {
     const saveButton = document.createElement("button");
     saveButton.type = "button";
@@ -2373,15 +2362,6 @@ async function loadSavedAnalysis(analysisId) {
     }
     if (payload.columns?.length && payload.rows?.length) {
       savedAnalysisDetail.appendChild(buildResultTable(payload.columns, payload.rows));
-    }
-    if (payload.sql) {
-      const details = document.createElement("details");
-      const summary = document.createElement("summary");
-      summary.textContent = "View saved SQL";
-      const sql = document.createElement("pre");
-      sql.textContent = payload.sql;
-      details.append(summary, sql);
-      savedAnalysisDetail.appendChild(details);
     }
     const remove = document.createElement("button");
     remove.type = "button";

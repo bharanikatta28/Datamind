@@ -77,7 +77,7 @@ class SQLValidationAgent:
     # functions can be added by an administrator through
     # DATAMIND_ALLOWED_SQL_FUNCTIONS.
     SAFE_FUNCTION_NAMES = {
-        "abs", "avg", "array_agg", "array_to_string", "bool_and", "bool_or",
+        "abs", "age", "avg", "array_agg", "array_to_string", "bool_and", "bool_or",
         "btrim", "cardinality", "cast", "ceil", "ceiling", "char_length",
         "character_length", "coalesce", "concat", "concat_ws", "count",
         "date_part", "date_trunc", "date", "date_bin", "dense_rank",
@@ -94,6 +94,15 @@ class SQLValidationAgent:
         "sum", "to_char", "to_date", "to_json", "to_jsonb",
         "to_timestamp", "trim", "trunc", "upper", "var_pop", "var_samp",
         "variance",
+    }
+
+    # Names the SQL parser gives to approved built-ins (to_char is read as
+    # time_to_str, for example). Only honoured for functions the parser itself
+    # recognises, never for a user function that happens to share the name.
+    PARSER_FUNCTION_NAMES = {
+        "current_date", "current_timestamp", "localtimestamp", "time_to_str",
+        "str_to_date", "str_to_time", "group_concat", "date_from_parts",
+        "j_s_o_n_array_agg",
     }
 
     BLOCKED_EXPRESSIONS = (
@@ -218,7 +227,9 @@ class SQLValidationAgent:
                 raise ValueError(
                     f"Restricted SQL function '{name or 'unknown'}' is not allowed."
                 )
-            if not name or name not in allowed_functions:
+            parser_known = (not isinstance(function, exp.Anonymous)
+                            and name in self.PARSER_FUNCTION_NAMES)
+            if not name or (name not in allowed_functions and not parser_known):
                 raise ValueError(
                     f"SQL function '{name or 'unknown'}' is not in DataMind's approved built-in function list. "
                     "An administrator may add a trusted function through DATAMIND_ALLOWED_SQL_FUNCTIONS."
